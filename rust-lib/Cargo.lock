@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "rln_lez_module"
-version = "6.1.1"
+version = "6.1.2"
 dependencies = [
  "base64",
  "borsh",

@@ -1164,7 +1164,7 @@ mod tests {
 
     #[test]
     fn a_listed_config_on_another_network_is_refused() {
-        let devnet_config = "9d6c0f59718f05ecb3f6ae58259821bfff6594e20866d6cd2a214c53e4ec0511";
+        let devnet_config = "7ea2a06b82c6df6f699e34fbdef72feaacd8ff1881f3d118909a73ceaf673e95";
         assert!(network_conflict(Some("devnet"), devnet_config).is_none());
         let reason = network_conflict(Some("testnet"), devnet_config).expect("conflict");
         assert!(reason.contains("on network devnet") && reason.contains("bound to testnet"));

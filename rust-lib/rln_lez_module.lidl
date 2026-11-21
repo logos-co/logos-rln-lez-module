@@ -51,8 +51,10 @@
 ; (nothing submitted); a never-included registration is re-sent; a payer that
 ; cannot be resolved or saved fails bring-up; a negative rate_limit is
 ; invalid_rate_limit; a pending reply carries rate_limit.
+; v6.1.2: the devnet network of the built-in table is the LEZ v0.4.0-rc3
+; devnet (devnet-0.4, devnet-0.4-mix); data only.
 module rln_lez_module {
-  version "6.1.1"
+  version "6.1.2"
   description "RLN registry provider (LEZ chain reads + registration/funding txs)"
   category "blockchain"
 
