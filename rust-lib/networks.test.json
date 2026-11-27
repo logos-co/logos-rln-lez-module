@@ -1,0 +1,41 @@
+{
+  "format": "lez-rln-networks",
+  "version": 1,
+  "networks": [
+    {
+      "reference": "devnet",
+      "description": "test fixture: two registries on one program deployment",
+      "sequencer": "http://46.225.45.199:3040/",
+      "registries": [
+        {
+          "deployment": "devnet-0.4",
+          "config_account": "9XLCUD4tggHKTU2yErjuxtJp75Pb2PHTUNyaQZYrNRgg",
+          "tree_id": "12bebb247d086ba51e5b8622e793863a066ed1b40d637012cbbf134e1d5f8960",
+          "registration_program_id": "8334e9e23f2779a464c8e76224cda148d09d28be4bd5620f82a6293f5f4d7b38",
+          "merkle_program_id": "ad246a5077b4198ed990c728349bc9f3d009a060a8da6e3cf41e9111587e4f99"
+        },
+        {
+          "deployment": "devnet-0.4-mix",
+          "config_account": "2RacihuUznbDrerdQqqf7gukkRnRbzXacsb4MnjC6sG9",
+          "tree_id": "e3375ba1968559947b0ab71d29035cfcaebef68cd27187df184233f01394866d",
+          "registration_program_id": "8334e9e23f2779a464c8e76224cda148d09d28be4bd5620f82a6293f5f4d7b38",
+          "merkle_program_id": "ad246a5077b4198ed990c728349bc9f3d009a060a8da6e3cf41e9111587e4f99"
+        }
+      ]
+    },
+    {
+      "reference": "testnet",
+      "description": "test fixture: one registry",
+      "sequencer": "https://testnet.lez.logos.co/",
+      "registries": [
+        {
+          "deployment": "testnet-v03-z3",
+          "config_account": "J3NXPWUspX2zqJU3tUbR6MHmm83aJc5AzvidEaBBKnat",
+          "tree_id": "4f3e8ef1b38ae86eb1e8180f6b864b10f0e5ff45b1a2e5ff84d8562b40fa0fc9",
+          "registration_program_id": "eb53eb29132ef2a4ae1073ee206ac584a7aeea560146c3a600f5f4034703ca68",
+          "merkle_program_id": "0a69f1b28291d32dc2d3442c2f333c22e5cfae891eb9a7e184b31c32156a8cee"
+        }
+      ]
+    }
+  ]
+}

@@ -7,6 +7,12 @@ use crate::rln_core::bytes_to_hex;
 
 const TABLE_JSON: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/networks.json"));
 
+// The lookups are tested on networks of their own: the table lists only the hosted chains that
+// run this module's LEZ release, and may list none.
+#[cfg(test)]
+const TEST_TABLE_JSON: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/networks.test.json"));
+
 const FORMAT: &str = "lez-rln-networks";
 
 #[derive(Deserialize)]
@@ -77,9 +83,13 @@ fn parse(raw: &str) -> Result<Vec<Network>, String> {
 }
 
 fn table() -> &'static [Network] {
+    #[cfg(not(test))]
+    let raw = TABLE_JSON;
+    #[cfg(test)]
+    let raw = TEST_TABLE_JSON;
     static TABLE: OnceLock<Vec<Network>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        parse(TABLE_JSON).unwrap_or_else(|e| {
+        parse(raw).unwrap_or_else(|e| {
             eprintln!("lez-rln networks: the embedded networks.json is unusable: {e}");
             Vec::new()
         })
@@ -107,11 +117,18 @@ pub(crate) fn known_references() -> Vec<&'static str> {
 mod tests {
     use super::*;
 
+    fn tables() -> [Vec<Network>; 2] {
+        [
+            parse(TABLE_JSON).expect("networks.json"),
+            parse(TEST_TABLE_JSON).expect("networks.test.json"),
+        ]
+    }
+
     #[test]
-    fn the_embedded_table_parses() {
-        let networks = parse(TABLE_JSON).expect("networks.json");
-        assert!(!networks.is_empty());
-        assert_eq!(table().len(), networks.len());
+    fn the_embedded_tables_parse() {
+        let [_, fixture] = tables();
+        assert!(!fixture.is_empty());
+        assert_eq!(table().len(), fixture.len());
     }
 
     #[test]
@@ -123,27 +140,35 @@ mod tests {
 
     #[test]
     fn references_are_lowercase_caip2_and_unique() {
-        let refs = known_references();
-        for r in &refs {
-            assert!(
-                !r.is_empty()
-                    && r.len() <= 32
-                    && r.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-                "'{r}' is not a CAIP-2 reference"
-            );
-            assert_eq!(*r, r.to_ascii_lowercase(), "'{r}' is not lowercase");
+        for networks in tables() {
+            let refs: Vec<&str> = networks.iter().map(|n| n.reference.as_str()).collect();
+            for r in &refs {
+                assert!(
+                    !r.is_empty()
+                        && r.len() <= 32
+                        && r.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                    "'{r}' is not a CAIP-2 reference"
+                );
+                assert_eq!(*r, r.to_ascii_lowercase(), "'{r}' is not lowercase");
+            }
+            let mut sorted = refs.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), refs.len(), "duplicate reference in {refs:?}");
         }
-        let mut sorted = refs.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), refs.len(), "duplicate reference in {refs:?}");
     }
 
     #[test]
     fn config_accounts_decode_and_are_unique() {
+        for networks in tables() {
+            check_config_accounts(&networks);
+        }
+    }
+
+    fn check_config_accounts(networks: &[Network]) {
         let mut seen = Vec::new();
-        for n in table() {
+        for n in networks {
             assert!(
                 !n.registries.is_empty(),
                 "{} lists no registry",
@@ -170,7 +195,7 @@ mod tests {
 
     #[test]
     fn sequencers_are_http_urls_with_a_trailing_slash() {
-        for n in table() {
+        for n in tables().iter().flatten() {
             let s = &n.sequencer;
             assert!(
                 (s.starts_with("http://") || s.starts_with("https://")) && s.ends_with('/'),
@@ -215,12 +240,5 @@ mod tests {
             network(&first.to_ascii_uppercase()).is_none(),
             "lookups are exact; callers lowercase"
         );
-    }
-
-    #[test]
-    fn the_references_consumers_name_exist() {
-        for reference in ["devnet", "testnet"] {
-            assert!(network(reference).is_some(), "no `{reference}` network");
-        }
     }
 }

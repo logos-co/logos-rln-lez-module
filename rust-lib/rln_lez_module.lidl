@@ -137,14 +137,16 @@ module rln_lez_module {
 
   ; Whether this module's wallet is open and usable, and which account it
   ; pays with:
-  ; {"detail":s,"network":s,"payer":hex64,"payer_public_key":hex64,"ready":b,
+  ; {"detail":s,"network":s,"payer":hex64,"payer_public_key":hex66,"ready":b,
   ;  "state":"pending"|"ready"|"failed"}.
   ; `network` (since 4.1.0) is the network the home is recorded as bound to,
   ; "" while unbound or when the home was configured by its operator.
-  ; `payer_public_key` (since 6.0.0) is the payer's public key, "" until ready
-  ; and when the wallet holds no key for it (logged at bring-up: such a payer
-  ; cannot sign). It is what funds the payer: genesis funding and a transfer
-  ; into an account that does not exist yet both go by public key.
+  ; `payer_public_key` (since 6.0.0) is the payer's initial key, in the text
+  ; LEZ writes one in (a genesis `identified.key`, `wallet account show`):
+  ; its key type byte then its 32-byte key commitment, lowercase hex starting
+  ; "00". "" until ready: a payer the wallet holds no secret for cannot sign,
+  ; and fails bring-up. It is what funds the payer: genesis funding and a
+  ; transfer into an account that does not exist yet both go by initial key.
   ; Never fails and never touches the chain — `payer` is read from local
   ; configuration, so it answers before the first sync, and callers poll this
   ; as a liveness probe. Ask get_native_balance what that account can afford.

@@ -10,8 +10,10 @@
 
   inputs = {
     logos-module-builder.url = "github:logos-co/logos-module-builder";
+    # A dev commit (#1159) whose tree is the v0.4.0 tag's but for a flake that can evaluate
+    # `core` (the tag's cannot), a test helper and core_ffi's dev-dependencies.
     logos-execution-zone.url =
-      "github:logos-blockchain/logos-execution-zone/v0.4.0-rc3";
+      "github:logos-blockchain/logos-execution-zone/0885ad750e0072506002ff6c1e9cbf606c65195c";
   };
 
   outputs = inputs@{ self, logos-module-builder, ... }:

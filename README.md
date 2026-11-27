@@ -20,8 +20,10 @@ module, so this module never handles secrets. The chain logic lives in-crate
   reads and the one transaction it sends.
 - `rust-lib/networks.json` + `rust-lib/src/networks.rs` — the built-in table of
   known networks (CAIP-2 reference → sequencer + registries), embedded at
-  compile time. Add one from an e2e descriptor with
-  `tools/add-network.sh <reference> <deployment.json>`.
+  compile time. It lists only hosted chains that run the LEZ release this
+  module links (`flake.nix`), so it can be empty. Add one from an e2e
+  descriptor with `tools/add-network.sh <reference> <deployment.json>`. The
+  unit tests look networks up in `rust-lib/networks.test.json` instead.
 - `rust-lib/src/fee_state.rs` — the raw JSON-RPC reads `core_ffi` has no
   call for: `getFeeState` (`get_fee_state`, since 4.2.0), `getLastBlockId`,
   `getTransaction` and the head block's timestamp (chain time, since 6.0.0),
@@ -39,9 +41,9 @@ module, so this module never handles secrets. The chain logic lives in-crate
 |---|---|
 | `LEE_WALLET_HOME_DIR` | An existing wallet home to adopt; default `<instance_persistence_path>/wallet-home`. |
 | `LEZ_RLN_SEQUENCER` | Sequencer URL for a home this module provisions. |
-| `LEZ_RLN_NETWORK` | A network from `rust-lib/networks.json`, by reference (e.g. `devnet`). Alone it provisions the home from the table; beside `LEZ_RLN_SEQUENCER` it only labels the home so a registry on another network is refused. |
+| `LEZ_RLN_NETWORK` | A network by CAIP-2 reference. Alone it provisions the home from `rust-lib/networks.json`, and fails for a reference the table does not list. Beside `LEZ_RLN_SEQUENCER` it only labels the home: `use_network` then refuses any other reference, and a registry the table places on another network is refused. |
 | `LEZ_RLN_PAYER` | The account that pays (base58 or hex). |
-| `LEZ_RLN_PAYER_KEY` | A funded account's private key (32-byte hex), imported at bring-up. |
+| `LEZ_RLN_PAYER_KEY` | A funded account's secret (32-byte hex, what `wallet account import public --secret` takes), imported at bring-up. The account is derived from the secret, so a private key from an older LEZ wallet names a different account. |
 
 Which chain a home talks to, first match wins:
 
@@ -55,7 +57,14 @@ Which chain a home talks to, first match wins:
 Cases 2-4 write `network.json` beside the config whenever the network has a
 name; a home bound that way is never re-pointed, and `use_network` refuses any
 other reference. A home without one (staged, or `LEZ_RLN_SEQUENCER` alone) is
-operator-configured and accepts any reference unchecked.
+operator-configured and accepts any reference unchecked. With an empty table,
+cases 3 and 4 refuse every reference: a chain is reached through case 1 or 2.
+
+A wallet home is tied to the LEZ release that wrote it: a storage this
+release cannot load fails bring-up (`failed`, naming the storage), it is not
+retried. Nothing starts bring-up again after a failure: point
+`LEE_WALLET_HOME_DIR` at a home made for this release, or move the storage
+aside, then restart the module.
 
 ## Staged sources (not committed)
 
@@ -126,17 +135,22 @@ the chain differs.
   `lez_core` module, because a host has exactly one `lez_core` wallet handle,
   `open`/`create_new` both refuse while one is open, there is no close, and
   nothing reads back the gas limit a wallet was opened with. A registration
-  needs ~9.1M cycles against a stock 2,000,000 default, so losing that race
-  meant every registration refused with a bare "Incorrect fee". The crate
-  keeps `#![deny(unsafe_code)]`: the Rust crate, never the C ABI.
+  needs ~9.1M cycles, so it needs a wallet opened with a gas limit near the
+  10,000,000 cap, which this one is (`GAS_LIMIT`). The crate keeps
+  `#![deny(unsafe_code)]`: the Rust crate, never the C ABI. Its copy of
+  `core_ffi.h`'s structs is hand-written; `wallet.rs` asserts their C sizes
+  and field offsets at compile time, so a header change it does not follow
+  fails the build.
 - **It cannot pay its own way, and that is structural.** A fee is reserved
   from a *native* balance, the payer must sign so the wallet has to hold its
-  key, and native balance enters an account only at genesis, over the bridge,
-  or by transfer from something already funded. `LEZ_RLN_PAYER_KEY` hands in
-  one funded key — imported, so it grants that one account and wipes nothing,
-  unlike a mnemonic restore. A wallet home that already holds a funded payer
-  needs none of that: adopting one through `LEE_WALLET_HOME_DIR` brings its
-  payer derivation with it.
+  secret, and native balance enters an account only at genesis, over the
+  bridge, or by transfer from something already funded. An account that does
+  not exist yet is funded by its initial key (`wallet_status`'s
+  `payer_public_key`). `LEZ_RLN_PAYER_KEY` hands in one funded account's
+  secret — imported, so it grants that one account and wipes nothing, unlike
+  a mnemonic restore. A wallet home that already holds a funded payer needs
+  none of that: adopting one through `LEE_WALLET_HOME_DIR` brings its payer
+  derivation with it.
 - **Bring-up runs on its own thread.** `on_context_ready` fires on the host's
   Qt main thread, and opening a wallet calibrates sequencers and then syncs
   the chain. Handlers wait on a condvar for a bounded window and answer an
@@ -150,9 +164,9 @@ the chain differs.
 - **`REG_IN_FLIGHT` dedup in `register_member`**: callers can fire
   register_member twice within seconds for the same membership. An on-chain
   idempotency pre-check cannot see a tx that is still confirming (60-90s on
-  testnet), and the double submit reuses the payer nonce — the second tx is
-  silently dropped and, on a virgin tree, poisoned the submitting wallet's
-  nonce sequence. The in-session (config_account, id_commitment) map returns
+  testnet), and the double submit reuses the payer nonce — the sequencer
+  keeps the first transaction it sees at an account's nonce and refuses any
+  other. The in-session (config_account, id_commitment) map returns
   the first submission's reply to duplicates.
 - **Funding methods** (`claim_tokens`/`get_token_balance`) mirror the
   tx-account order + signing flags of the deployed programs exactly: claim
