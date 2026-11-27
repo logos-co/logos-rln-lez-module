@@ -138,9 +138,12 @@ the chain differs.
   needs ~9.1M cycles, so it needs a wallet opened with a gas limit near the
   10,000,000 cap, which this one is (`GAS_LIMIT`). The crate keeps
   `#![deny(unsafe_code)]`: the Rust crate, never the C ABI. Its copy of
-  `core_ffi.h`'s structs is hand-written; `wallet.rs` asserts their C sizes
-  and field offsets at compile time, so a header change it does not follow
-  fails the build.
+  `core_ffi.h`'s structs and enums is hand-written, and the same layout
+  numbers are checked in two places that must change together:
+  `src/core_ffi_layout.cpp` checks the real header in the plugin build (a
+  LEZ change fails `nix build`, not `cargo`), and `wallet.rs` checks the Rust
+  copy at compile time (an edit to the copy fails `cargo build`). The crate is
+  built without LEZ's header, so neither check can do the other's job.
 - **It cannot pay its own way, and that is structural.** A fee is reserved
   from a *native* balance, the payer must sign so the wallet has to hold its
   secret, and native balance enters an account only at genesis, over the

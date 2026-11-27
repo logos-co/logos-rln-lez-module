@@ -10,8 +10,11 @@ endif()
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/metadata.json
                ${CMAKE_CURRENT_BINARY_DIR}/metadata.json COPYONLY)
 
+# core_ffi_layout.cpp holds no code: it checks the core_ffi.h that EXTERNAL_LIBS puts on the
+# include path against the struct layouts rust-lib/src/wallet.rs copies by hand.
 logos_module(
     NAME rln_lez_module
+    SOURCES src/core_ffi_layout.cpp
     EXTERNAL_LIBS core_ffi
 )
 

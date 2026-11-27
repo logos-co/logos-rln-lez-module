@@ -97,7 +97,16 @@ fn table() -> &'static [Network] {
 }
 
 pub(crate) fn network(reference: &str) -> Option<&'static Network> {
-    table().iter().find(|n| n.reference == reference)
+    find(table(), reference)
+}
+
+pub(crate) fn find<'a>(networks: &'a [Network], reference: &str) -> Option<&'a Network> {
+    networks.iter().find(|n| n.reference == reference)
+}
+
+#[cfg(test)]
+pub(crate) fn shipped() -> Vec<Network> {
+    parse(TABLE_JSON).expect("networks.json")
 }
 
 pub(crate) fn network_of_config(config_hex: &str) -> Option<&'static Network> {
@@ -119,7 +128,7 @@ mod tests {
 
     fn tables() -> [Vec<Network>; 2] {
         [
-            parse(TABLE_JSON).expect("networks.json"),
+            shipped(),
             parse(TEST_TABLE_JSON).expect("networks.test.json"),
         ]
     }

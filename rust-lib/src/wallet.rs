@@ -37,6 +37,8 @@ mod ffi {
 
     pub type WalletHandle = c_void;
 
+    // FfiOperationError values, here and in `describe`; src/core_ffi_layout.cpp checks each
+    // against the header, so change both together.
     pub const SUCCESS: i32 = 0;
     pub const WALLET_NOT_INITIALIZED: i32 = 5;
     pub const STORAGE_ERROR: i32 = 7;
@@ -121,6 +123,8 @@ mod ffi {
         }
     }
 
+    // FfiAccountIdentityKind and FfiKeyType values, checked against the header by
+    // src/core_ffi_layout.cpp.
     pub const KIND_PUBLIC: i32 = 0;
     pub const KIND_PUBLIC_NO_SIGN: i32 = 1;
     pub const KIND_PUBLIC_PDA: i32 = 9;
@@ -360,10 +364,11 @@ mod ffi {
         pub fn primitives_ffi_free_cstring(block: *mut c_char);
     }
 
-    // The layouts a C compiler gives core_ffi.h's structs on a 64-bit target. Nothing checks
-    // this hand-written copy against the header, so a struct LEZ changes and this copy does
-    // not follow fails the build here instead of corrupting memory at run time. A field that
-    // padding follows also states its width (`@ offset: width`): the next offset does not pin it.
+    // The layouts a C compiler gives core_ffi.h's structs on a 64-bit target, checked against
+    // the copies above: an edit to a copy that leaves the C layout fails the build here. The
+    // header itself is not visible to this crate's build; src/core_ffi_layout.cpp checks it
+    // against the same numbers in the plugin build. Change both together. A field that padding
+    // follows also states its width (`@ offset: width`): the next offset does not pin it.
     #[cfg(target_pointer_width = "64")]
     const _: () = {
         use std::mem::offset_of;
@@ -540,14 +545,16 @@ pub(crate) fn plan_home(home: &Path, env: EnvView) -> Plan {
                     source: Source::Table,
                 },
             },
-            None => Plan::Failed(format!("{NETWORK_ENV}: {}", unknown_network(&env.network))),
+            None => Plan::Failed(format!(
+                "{NETWORK_ENV}: {}",
+                unknown_network(&env.network, &networks::known_references())
+            )),
         };
     }
     Plan::AwaitSelection
 }
 
-fn unknown_network(reference: &str) -> String {
-    let known = networks::known_references();
+fn unknown_network(reference: &str, known: &[&str]) -> String {
     let known = if known.is_empty() {
         "none".to_owned()
     } else {
@@ -770,7 +777,10 @@ fn select_network(sel: &mut Selector, reference: &str) -> (NetworkReply, Action)
 
     let Some(network) = networks::network(&reference) else {
         return (
-            NetworkReply::refused(unknown_network(&reference), ""),
+            NetworkReply::refused(
+                unknown_network(&reference, &networks::known_references()),
+                "",
+            ),
             Action::None,
         );
     };
@@ -1139,8 +1149,10 @@ fn initial_key_of(handle: &Handle, payer_hex: &str) -> Result<String, String> {
         .ok_or_else(|| format!("the payer {payer_hex} is not 32-byte hex"))?;
     let id = ffi::Bytes32 { data: bytes };
     let mut out = ffi::SigningKeyState::default();
-    // SAFETY: a live handle, an id we own alive across the call, and an out
-    // struct we own.
+    // SAFETY: a live handle, an id we own alive across the call, and an out struct we own. The
+    // library writes a whole `FfiSigningKeyState` into `out`, which is sound because
+    // `SigningKeyState` has that C struct's layout: the `layout!` block in `ffi` checks the copy
+    // and src/core_ffi_layout.cpp checks the header, against the same numbers.
     let rc = unsafe {
         ffi::wallet_ffi_get_public_account_initial_key(handle.0, &raw const id, &raw mut out)
     };
@@ -2114,6 +2126,17 @@ mod tests {
         assert!(again.accepted);
         assert_eq!(action, Action::None);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_shipped_table_refuses_a_network_and_knows_none() {
+        let shipped = networks::shipped();
+        assert!(networks::find(&shipped, "devnet").is_none());
+        let known: Vec<&str> = shipped.iter().map(|n| n.reference.as_str()).collect();
+        assert_eq!(
+            unknown_network("devnet", &known),
+            "unknown network 'devnet' (known: none); set LEZ_RLN_SEQUENCER or LEE_WALLET_HOME_DIR"
+        );
     }
 
     #[test]
