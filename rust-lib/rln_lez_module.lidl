@@ -53,8 +53,14 @@
 ; invalid_rate_limit; a pending reply carries rate_limit.
 ; v6.1.2: the devnet network of the built-in table is the LEZ v0.4.0-rc3
 ; devnet (devnet-0.4, devnet-0.4-mix); data only.
+; v6.2.0 moves to LEZ v0.4.0 and talks to no earlier chain. The surface is
+; unchanged; what changed underneath: wallet_status's payer_public_key is the
+; payer's initial key (hex66: the key type byte, then the key commitment),
+; LEZ_RLN_PAYER_KEY is an account secret and names another account than on
+; rc3, a wallet home another LEZ release wrote ends bring-up, and the
+; built-in network table is empty until a hosted chain runs v0.4.0.
 module rln_lez_module {
-  version "6.1.2"
+  version "6.2.0"
   description "RLN registry provider (LEZ chain reads + registration/funding txs)"
   category "blockchain"
 

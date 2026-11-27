@@ -1315,7 +1315,7 @@ dependencies = [
 [[package]]
 name = "rln-layouts"
 version = "0.1.0"
-source = "git+https://github.com/logos-co/logos-lez-rln.git?rev=a06b04455d20e129ee974f211cf3a3c6fcdb21b3#a06b04455d20e129ee974f211cf3a3c6fcdb21b3"
+source = "git+https://github.com/logos-co/logos-lez-rln.git?rev=e7c09e04d11ecf23223080b024948a304f01e5a1#e7c09e04d11ecf23223080b024948a304f01e5a1"
 dependencies = [
  "borsh",
  "bytemuck",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "rln_lez_module"
-version = "6.1.2"
+version = "6.2.0"
 dependencies = [
  "base64",
  "borsh",

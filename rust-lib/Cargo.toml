@@ -1,6 +1,6 @@
 [package]
 name    = "rln_lez_module"
-version = "6.1.2"
+version = "6.2.0"
 edition = "2021"
 rust-version = "1.87"
 
@@ -14,7 +14,7 @@ crate-type = ["staticlib"]
 panic = "abort"
 
 [dependencies]
-rln-layouts = { git = "https://github.com/logos-co/logos-lez-rln.git", rev = "a06b04455d20e129ee974f211cf3a3c6fcdb21b3" }
+rln-layouts = { git = "https://github.com/logos-co/logos-lez-rln.git", rev = "e7c09e04d11ecf23223080b024948a304f01e5a1" }
 sha2 = "0.10"
 borsh = { version = "1", default-features = false, features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
