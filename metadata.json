@@ -1,7 +1,7 @@
 {
   "name": "rln_lez_module",
   "display_name": "RLN LEZ Module",
-  "version": "6.3.0",
+  "version": "6.3.1",
   "description": "RLN registry provider (LEZ chain reads + registration/funding txs)",
   "author": "Logos Blockchain Team",
   "type": "core",

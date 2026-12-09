@@ -169,6 +169,7 @@ struct RlnConfigContext {
     merkle_program: [u8; 32],
 }
 
+#[derive(Debug)]
 struct RegistryProblem {
     status: &'static str,
     detail: String,
@@ -205,9 +206,8 @@ fn config_account(config_account_id: &str) -> Result<[u8; 32], RegistryProblem> 
 
 fn config_context(config: &[u8; 32]) -> Result<RlnConfigContext, RegistryProblem> {
     let config_hex = bytes_to_hex(config);
-    if let Some(reason) = network_conflict(wallet::bound_network().as_deref(), &config_hex) {
-        return Err(RegistryProblem::new("network_conflict", reason));
-    }
+    let binding = wallet::home_binding();
+    let expected = validate_config_for_binding(&binding, &config_hex)?;
     let Some(states) = fetch_actor_states(config) else {
         return Err(RegistryProblem::new(
             "unreachable",
@@ -245,6 +245,24 @@ fn config_context(config: &[u8; 32]) -> Result<RlnConfigContext, RegistryProblem
     }
     let merkle_program =
         native::config_field_32(&config_data, native::CONFIG_OFFSET_MERKLE_PROGRAM_ID);
+    let allowed_env = match std::env::var("LEZ_RLN_ALLOWED_PROGRAMS") {
+        Ok(val) => Some(val),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(RegistryProblem::new(
+                "network_conflict",
+                "LEZ_RLN_ALLOWED_PROGRAMS is not valid UTF-8".to_owned(),
+            ));
+        }
+    };
+    verify_config_context(
+        config,
+        &registration_program,
+        &merkle_program,
+        &config_data,
+        expected,
+        allowed_env.as_deref(),
+    )?;
     Ok(RlnConfigContext {
         config_account: *config,
         config_data,
@@ -253,15 +271,232 @@ fn config_context(config: &[u8; 32]) -> Result<RlnConfigContext, RegistryProblem
     })
 }
 
-fn network_conflict(bound: Option<&str>, config_hex: &str) -> Option<String> {
-    let bound = bound?;
-    let listed = networks::network_of_config(config_hex)?;
-    (listed.reference != bound).then(|| {
-        format!(
-            "config account {config_hex} is on network {}, but this wallet is bound to {bound}",
-            listed.reference
-        )
-    })
+fn validate_config_for_binding(
+    binding: &wallet::HomeBinding,
+    config_hex: &str,
+) -> Result<Option<&'static networks::Registry>, RegistryProblem> {
+    let listed = networks::registry_of_config(config_hex);
+    match binding {
+        wallet::HomeBinding::Recorded {
+            network,
+            source: wallet::Source::Table,
+        } => match listed {
+            None => Err(RegistryProblem::new(
+                "network_conflict",
+                format!("config account {config_hex} is not listed for table network {network}"),
+            )),
+            Some((net, _)) if net.reference != *network => Err(RegistryProblem::new(
+                "network_conflict",
+                format!(
+                    "config account {config_hex} is on network {}, but this wallet is bound to {network}",
+                    net.reference
+                ),
+            )),
+            Some((_, reg)) => Ok(Some(reg)),
+        },
+        wallet::HomeBinding::Recorded {
+            network,
+            source: wallet::Source::Env,
+        } => match listed {
+            Some((net, _)) if net.reference != *network => Err(RegistryProblem::new(
+                "network_conflict",
+                format!(
+                    "config account {config_hex} is on network {}, but this wallet is bound to {network}",
+                    net.reference
+                ),
+            )),
+            Some((_, reg)) => Ok(Some(reg)),
+            None => Ok(None),
+        },
+        wallet::HomeBinding::Operator
+        | wallet::HomeBinding::Unresolved
+        | wallet::HomeBinding::Awaiting
+        | wallet::HomeBinding::Failed => Ok(listed.map(|(_, reg)| reg)),
+    }
+}
+
+fn validate_program_allowlist(
+    raw_env: Option<&str>,
+    registration_program: &[u8; 32],
+    merkle_program: &[u8; 32],
+) -> Result<(), RegistryProblem> {
+    let Some(raw) = raw_env else {
+        return Ok(());
+    };
+    if raw.trim().is_empty() {
+        return Err(RegistryProblem::new(
+            "network_conflict",
+            "LEZ_RLN_ALLOWED_PROGRAMS is set but empty".to_owned(),
+        ));
+    }
+    let mut allowed = Vec::new();
+    for part in raw.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            return Err(RegistryProblem::new(
+                "network_conflict",
+                format!("LEZ_RLN_ALLOWED_PROGRAMS contains an empty entry in '{raw}'"),
+            ));
+        }
+        if let Some((reg_raw, merkle_raw)) = entry.split_once(':') {
+            let (reg_str, merkle_str) = (reg_raw.trim(), merkle_raw.trim());
+            let Some(reg) = (!reg_str.is_empty())
+                .then(|| hex::account_id_bytes(reg_str))
+                .flatten()
+            else {
+                return Err(RegistryProblem::new(
+                    "network_conflict",
+                    format!(
+                        "LEZ_RLN_ALLOWED_PROGRAMS entry '{entry}' has an invalid registration program id"
+                    ),
+                ));
+            };
+            let Some(merkle) = (!merkle_str.is_empty())
+                .then(|| hex::account_id_bytes(merkle_str))
+                .flatten()
+            else {
+                return Err(RegistryProblem::new(
+                    "network_conflict",
+                    format!(
+                        "LEZ_RLN_ALLOWED_PROGRAMS entry '{entry}' has an invalid merkle program id"
+                    ),
+                ));
+            };
+            allowed.push((reg, Some(merkle)));
+        } else {
+            let Some(reg) = hex::account_id_bytes(entry) else {
+                return Err(RegistryProblem::new(
+                    "network_conflict",
+                    format!(
+                        "LEZ_RLN_ALLOWED_PROGRAMS entry '{entry}' is not a valid 32-byte program id"
+                    ),
+                ));
+            };
+            allowed.push((reg, None));
+        }
+    }
+    if allowed.iter().any(|(reg, merkle)| {
+        reg == registration_program && merkle.is_none_or(|m| m == *merkle_program)
+    }) {
+        Ok(())
+    } else {
+        Err(RegistryProblem::new(
+            "network_conflict",
+            format!(
+                "programs (registration {}, merkle {}) are not allowed by LEZ_RLN_ALLOWED_PROGRAMS",
+                bytes_to_hex(registration_program),
+                bytes_to_hex(merkle_program)
+            ),
+        ))
+    }
+}
+
+fn verify_config_context(
+    config: &[u8; 32],
+    registration_program: &[u8; 32],
+    merkle_program: &[u8; 32],
+    config_data: &[u8],
+    expected: Option<&networks::Registry>,
+    allowed_env: Option<&str>,
+) -> Result<(), RegistryProblem> {
+    let derived_config = native::config_account_id(config_data, registration_program)
+        .map_err(|e| RegistryProblem::new("unexpected_layout", e))?;
+    if derived_config != *config {
+        return Err(RegistryProblem::new(
+            "unexpected_layout",
+            "config account does not match derived config PDA".to_owned(),
+        ));
+    }
+    if let Some(expected) = expected {
+        let parse_expected = |label: &str, raw: &str| -> Result<[u8; 32], RegistryProblem> {
+            hex::canonical_account_hex(raw)
+                .and_then(|canonical| hex_to_bytes32(&canonical))
+                .ok_or_else(|| {
+                    RegistryProblem::new(
+                        "unexpected_layout",
+                        format!("listed {label} '{raw}' is not a valid 32-byte account id"),
+                    )
+                })
+        };
+        let expected_reg =
+            parse_expected("registration_program_id", &expected.registration_program_id)?;
+        if *registration_program != expected_reg {
+            return Err(RegistryProblem::new(
+                "unexpected_layout",
+                format!(
+                    "config account {} is owned by registration program {}, expected listed {}",
+                    bytes_to_hex(config),
+                    bytes_to_hex(registration_program),
+                    bytes_to_hex(&expected_reg)
+                ),
+            ));
+        }
+        let expected_merkle = parse_expected("merkle_program_id", &expected.merkle_program_id)?;
+        if *merkle_program != expected_merkle {
+            return Err(RegistryProblem::new(
+                "unexpected_layout",
+                format!(
+                    "config account {} references merkle program {}, expected listed {}",
+                    bytes_to_hex(config),
+                    bytes_to_hex(merkle_program),
+                    bytes_to_hex(&expected_merkle)
+                ),
+            ));
+        }
+        let expected_tree_id = parse_expected("tree_id", &expected.tree_id)?;
+        let actual_tree_id =
+            native::config_field_32(config_data, native::CONFIG_OFFSET_TREE_ID);
+        if actual_tree_id != expected_tree_id {
+            return Err(RegistryProblem::new(
+                "unexpected_layout",
+                format!(
+                    "config account {} has tree_id {}, expected listed {}",
+                    bytes_to_hex(config),
+                    bytes_to_hex(&actual_tree_id),
+                    bytes_to_hex(&expected_tree_id)
+                ),
+            ));
+        }
+    }
+    validate_program_allowlist(allowed_env, registration_program, merkle_program)
+}
+
+fn check_caller(allowed_modules: &[&str], method: &str) -> Result<(), String> {
+    let Some(doc) = logos_rust_sdk::current_caller_json() else {
+        #[cfg(test)]
+        return Ok(());
+        #[cfg(not(test))]
+        return Err(format!(
+            "unauthorized_caller: '{}' is not allowed to call {method}",
+            logos_rust_sdk::LogosCaller::Unknown.identity()
+        ));
+    };
+    let caller = logos_rust_sdk::LogosCaller::from_json(&doc);
+    match &caller {
+        logos_rust_sdk::LogosCaller::HostAnchor => Ok(()),
+        logos_rust_sdk::LogosCaller::Module { name, .. }
+            if allowed_modules.contains(&name.as_str()) =>
+        {
+            Ok(())
+        }
+        _ => Err(format!(
+            "unauthorized_caller: '{}' is not allowed to call {method}",
+            caller.identity()
+        )),
+    }
+}
+
+fn check_payer_arg(payer_account_id: &str, own_payer: &str) -> Result<(), String> {
+    if payer_account_id.trim().is_empty() {
+        return Ok(());
+    }
+    let resolved = resolve_account_id(payer_account_id);
+    if resolved.is_empty() || own_payer.is_empty() || resolved != own_payer {
+        return Err(
+            "unauthorized_payer: register_member only pays from the module's own payer".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn fee_payer_hex() -> &'static str {
@@ -304,7 +539,17 @@ fn derive_register_plan(
         &ctx.registration_program,
         id_commitment,
     ) {
-        Ok(plan) => Some(plan),
+        Ok(plan) => {
+            if plan.config_account_id != ctx.config_account {
+                eprintln!(
+                    "{who}: derived config PDA {} does not match config account {}",
+                    bytes_to_hex(&plan.config_account_id),
+                    bytes_to_hex(&ctx.config_account)
+                );
+                return None;
+            }
+            Some(plan)
+        }
         Err(e) => {
             eprintln!("{who}: register_plan failed: {e}");
             None
@@ -444,6 +689,14 @@ fn submit_register(
     payer_hex: &str,
     who: &str,
 ) -> Result<wallet::SendResult, String> {
+    if plan.config_account_id != ctx.config_account {
+        eprintln!(
+            "{who}: derived config PDA {} does not match config account {}",
+            bytes_to_hex(&plan.config_account_id),
+            bytes_to_hex(&ctx.config_account)
+        );
+        return Err("config account does not match derived config PDA".to_owned());
+    }
     let Some(payer) = hex_to_bytes32(payer_hex) else {
         eprintln!("{who}: payer {payer_hex} is not 32-byte hex");
         return Err(format!("payer {payer_hex} is not 32-byte hex"));
@@ -742,6 +995,17 @@ impl RlnLezModule for RlnLezModuleImpl {
     }
 
     fn use_network(&self, reference: String) -> String {
+        if let Err(why) = check_caller(&["rln_module"], "use_network") {
+            eprintln!("use_network: {why}");
+            return serde_json::json!({
+                "accepted": false,
+                "detail": why,
+                "network": "",
+                "retry": false,
+                "source": "",
+            })
+            .to_string();
+        }
         wallet::use_network(&reference)
     }
 
@@ -768,6 +1032,17 @@ impl RlnLezModule for RlnLezModuleImpl {
         id_commitment_hex: String,
         rate_limit: i64,
     ) -> String {
+        if let Err(why) = check_caller(
+            &["rln_module", "membership_allocation_module"],
+            "register_member",
+        ) {
+            eprintln!("register_member: {why}");
+            return RegisterReply::refused(why).to_json();
+        }
+        if let Err(why) = check_payer_arg(&payer_account_id, wallet::payer_hex()) {
+            eprintln!("register_member: {why}");
+            return RegisterReply::refused(why).to_json();
+        }
         let Ok(rate_limit) = u64::try_from(rate_limit) else {
             eprintln!("register_member: negative rate_limit {rate_limit}");
             return RegisterReply::refused(format!("invalid_rate_limit: {rate_limit} is negative"))
@@ -782,14 +1057,14 @@ impl RlnLezModule for RlnLezModuleImpl {
             return String::new();
         };
 
-        let payer_hex = if payer_account_id.trim().is_empty() {
-            wallet::payer_hex().to_owned()
-        } else {
-            resolve_account_id(&payer_account_id)
-        };
+        let payer_hex = wallet::payer_hex().to_owned();
         if payer_hex.is_empty() {
             eprintln!("register_member: no payer — the wallet has not resolved one yet");
             return String::new();
+        }
+        if let Err(why) = check_payer_arg(&payer_account_id, &payer_hex) {
+            eprintln!("register_member: {why}");
+            return RegisterReply::refused(why).to_json();
         }
 
         let Some(plan) = derive_register_plan(&ctx, &id_commitment, "register_member") else {
@@ -1165,11 +1440,385 @@ mod tests {
     #[test]
     fn a_listed_config_on_another_network_is_refused() {
         let devnet_config = "7ea2a06b82c6df6f699e34fbdef72feaacd8ff1881f3d118909a73ceaf673e95";
-        assert!(network_conflict(Some("devnet"), devnet_config).is_none());
-        let reason = network_conflict(Some("testnet"), devnet_config).expect("conflict");
-        assert!(reason.contains("on network devnet") && reason.contains("bound to testnet"));
-        assert!(network_conflict(None, devnet_config).is_none());
-        assert!(network_conflict(Some("testnet"), &"ab".repeat(32)).is_none());
+        let unlisted_config = "ab".repeat(32);
+
+        let table_devnet = wallet::HomeBinding::Recorded {
+            network: "devnet".to_owned(),
+            source: wallet::Source::Table,
+        };
+        let table_testnet = wallet::HomeBinding::Recorded {
+            network: "testnet".to_owned(),
+            source: wallet::Source::Table,
+        };
+        assert!(validate_config_for_binding(&table_devnet, devnet_config)
+            .unwrap()
+            .is_some());
+        let cross = validate_config_for_binding(&table_testnet, devnet_config)
+            .err()
+            .expect("cross-network conflict");
+        assert_eq!(cross.status, "network_conflict");
+        assert!(cross.detail.contains("on network devnet") && cross.detail.contains("bound to testnet"));
+        let unlisted = validate_config_for_binding(&table_devnet, &unlisted_config)
+            .err()
+            .expect("table-bound home must refuse unlisted config");
+        assert_eq!(unlisted.status, "network_conflict");
+        assert!(unlisted.detail.contains("not listed for table network devnet"));
+
+        let env_devnet = wallet::HomeBinding::Recorded {
+            network: "devnet".to_owned(),
+            source: wallet::Source::Env,
+        };
+        let env_testnet = wallet::HomeBinding::Recorded {
+            network: "testnet".to_owned(),
+            source: wallet::Source::Env,
+        };
+        assert!(validate_config_for_binding(&env_devnet, devnet_config)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            validate_config_for_binding(&env_testnet, devnet_config)
+                .err()
+                .expect("env cross-network conflict")
+                .status,
+            "network_conflict"
+        );
+        assert!(validate_config_for_binding(&env_testnet, &unlisted_config)
+            .unwrap()
+            .is_none());
+
+        for binding in [
+            wallet::HomeBinding::Operator,
+            wallet::HomeBinding::Unresolved,
+            wallet::HomeBinding::Awaiting,
+            wallet::HomeBinding::Failed,
+        ] {
+            assert!(validate_config_for_binding(&binding, devnet_config)
+                .unwrap()
+                .is_some());
+            assert!(validate_config_for_binding(&binding, &unlisted_config)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    fn make_test_config_bytes(merkle_program: [u8; 32], tree_id: [u8; 32]) -> Vec<u8> {
+        let cfg = rln_layouts::ConfigState {
+            merkle_program_id: merkle_program,
+            tree_id,
+            price_per_unit: 1_000,
+            treasury_account_id: [0x33; 32],
+            total_registrations: 0,
+            max_total_rate_limit: 100_000,
+            current_total_rate_limit: 0,
+            active_duration_for_new_memberships_sec: 100,
+            grace_period_duration_for_new_memberships_sec: 10,
+            min_rate_limit: 10,
+            max_rate_limit: 1_000,
+        };
+        borsh::to_vec(&cfg).unwrap()
+    }
+
+    #[test]
+    fn listed_config_program_merkle_and_tree_ids_are_verified() {
+        let reg = &networks::network("devnet").unwrap().registries[0];
+        let expected_reg = hex::account_id_bytes(&reg.registration_program_id).unwrap();
+        let expected_merkle = hex::account_id_bytes(&reg.merkle_program_id).unwrap();
+        let expected_tree = hex::account_id_bytes(&reg.tree_id).unwrap();
+        let good_data = make_test_config_bytes(expected_merkle, expected_tree);
+        let good_config = native::config_account_id(&good_data, &expected_reg).unwrap();
+        assert_eq!(
+            Some(good_config),
+            hex::account_id_bytes(&reg.config_account),
+            "listed devnet config matches derived config PDA"
+        );
+        assert!(verify_config_context(
+            &good_config,
+            &expected_reg,
+            &expected_merkle,
+            &good_data,
+            Some(reg),
+            None,
+        )
+        .is_ok());
+
+        let wrong_reg = [0xAA; 32];
+        let forged_reg_config = native::config_account_id(&good_data, &wrong_reg).unwrap();
+        let err = verify_config_context(
+            &forged_reg_config,
+            &wrong_reg,
+            &expected_merkle,
+            &good_data,
+            Some(reg),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, "unexpected_layout");
+        assert!(err.detail.contains("registration program"));
+
+        let wrong_merkle = [0xBB; 32];
+        let wrong_merkle_data = make_test_config_bytes(wrong_merkle, expected_tree);
+        let err = verify_config_context(
+            &good_config,
+            &expected_reg,
+            &wrong_merkle,
+            &wrong_merkle_data,
+            Some(reg),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, "unexpected_layout");
+        assert!(err.detail.contains("merkle program"));
+
+        let wrong_tree = [0xCC; 32];
+        let wrong_tree_data = make_test_config_bytes(expected_merkle, wrong_tree);
+        let forged_tree_config = native::config_account_id(&wrong_tree_data, &expected_reg).unwrap();
+        let err = verify_config_context(
+            &forged_tree_config,
+            &expected_reg,
+            &expected_merkle,
+            &wrong_tree_data,
+            Some(reg),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, "unexpected_layout");
+        assert!(err.detail.contains("tree_id"));
+    }
+
+    #[test]
+    fn config_account_pda_mismatch_is_refused() {
+        let reg_prog = [0x11; 32];
+        let merkle_prog = [0x22; 32];
+        let tree_id = [0x33; 32];
+        let data = make_test_config_bytes(merkle_prog, tree_id);
+        let derived = native::config_account_id(&data, &reg_prog).unwrap();
+        assert!(verify_config_context(
+            &derived,
+            &reg_prog,
+            &merkle_prog,
+            &data,
+            None,
+            None,
+        )
+        .is_ok());
+
+        let wrong_config = [0x99; 32];
+        let err = verify_config_context(
+            &wrong_config,
+            &reg_prog,
+            &merkle_prog,
+            &data,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, "unexpected_layout");
+        assert_eq!(err.detail, "config account does not match derived config PDA");
+    }
+
+    #[test]
+    fn program_allowlist_validates_entries_and_fails_closed() {
+        let reg_prog = [0x11; 32];
+        let merkle_prog = [0x22; 32];
+        let other_prog = [0x44; 32];
+        let reg_hex = bytes_to_hex(&reg_prog);
+        let merkle_hex = bytes_to_hex(&merkle_prog);
+        let other_hex = bytes_to_hex(&other_prog);
+        let reg_b58 = crate::base58::encode32(&reg_prog);
+        let data = make_test_config_bytes(merkle_prog, [0x33; 32]);
+        let config = native::config_account_id(&data, &reg_prog).unwrap();
+
+        assert!(verify_config_context(&config, &reg_prog, &merkle_prog, &data, None, None).is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            "not-a-program",
+            &format!("{reg_hex},not-a-program"),
+            &format!("{reg_hex},"),
+            &format!("{reg_hex}:"),
+            &format!(":{merkle_hex}"),
+            &format!("{reg_hex}:{merkle_hex}:extra"),
+        ] {
+            let err = validate_program_allowlist(Some(bad), &reg_prog, &merkle_prog).unwrap_err();
+            assert_eq!(err.status, "network_conflict", "input: {bad:?}");
+        }
+
+        assert!(validate_program_allowlist(Some(&reg_hex), &reg_prog, &merkle_prog).is_ok());
+        assert!(
+            validate_program_allowlist(Some(&format!("0x{}", reg_hex.to_ascii_uppercase())), &reg_prog, &other_prog)
+                .is_ok()
+        );
+        assert!(validate_program_allowlist(Some(&reg_b58), &reg_prog, &merkle_prog).is_ok());
+        assert!(validate_program_allowlist(
+            Some(&format!("{other_hex},{reg_hex}:{merkle_hex}")),
+            &reg_prog,
+            &merkle_prog,
+        )
+        .is_ok());
+
+        let mismatch_reg = validate_program_allowlist(Some(&other_hex), &reg_prog, &merkle_prog)
+            .unwrap_err();
+        assert_eq!(mismatch_reg.status, "network_conflict");
+
+        let mismatch_merkle = validate_program_allowlist(
+            Some(&format!("{reg_hex}:{other_hex}")),
+            &reg_prog,
+            &merkle_prog,
+        )
+        .unwrap_err();
+        assert_eq!(mismatch_merkle.status, "network_conflict");
+        assert_eq!(
+            verify_config_context(
+                &config,
+                &reg_prog,
+                &merkle_prog,
+                &data,
+                None,
+                Some(&other_hex),
+            )
+            .unwrap_err()
+            .status,
+            "network_conflict"
+        );
+    }
+
+    struct CallerGuard;
+
+    impl CallerGuard {
+        #[expect(
+            unsafe_code,
+            reason = "unit-test helper pushing the thread-local caller via logos_rust_sdk::set_call_caller"
+        )]
+        fn push(doc: &str) -> Self {
+            let c = std::ffi::CString::new(doc).unwrap();
+            // SAFETY: `c` is a valid NUL-terminated CString alive across the call.
+            unsafe { logos_rust_sdk::set_call_caller(c.as_ptr()) };
+            Self
+        }
+    }
+
+    impl Drop for CallerGuard {
+        #[expect(
+            unsafe_code,
+            reason = "unit-test helper popping the thread-local caller via logos_rust_sdk::set_call_caller"
+        )]
+        fn drop(&mut self) {
+            // SAFETY: NULL is the documented pop sentinel for `set_call_caller`.
+            unsafe { logos_rust_sdk::set_call_caller(std::ptr::null()) };
+        }
+    }
+
+    #[test]
+    fn register_member_enforces_caller_allowlist() {
+        for bad in [
+            r#"{"kind":"module","name":"chat_module"}"#,
+            r#"{"kind":"operator","name":"ops"}"#,
+            r#"{"kind":"derived","parent":"rln_module","leaf":"ui"}"#,
+            r#"{"kind":"unknown"}"#,
+        ] {
+            let _guard = CallerGuard::push(bad);
+            let reply = RlnLezModuleImpl.register_member(
+                String::new(),
+                String::new(),
+                "01".repeat(32),
+                100,
+            );
+            let doc: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            let err = doc["error"].as_str().unwrap();
+            assert!(
+                err.starts_with("unauthorized_caller: "),
+                "caller {bad} got {reply}"
+            );
+        }
+
+        for ok in [
+            r#"{"kind":"module","name":"rln_module"}"#,
+            r#"{"kind":"module","name":"membership_allocation_module"}"#,
+            r#"{"kind":"host"}"#,
+        ] {
+            let _guard = CallerGuard::push(ok);
+            let reply =
+                RlnLezModuleImpl.register_member(String::new(), String::new(), "00".repeat(32), -1);
+            assert_eq!(
+                reply,
+                r#"{"error":"invalid_rate_limit: -1 is negative"}"#,
+                "caller {ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn use_network_enforces_caller_allowlist() {
+        for bad in [
+            r#"{"kind":"module","name":"membership_allocation_module"}"#,
+            r#"{"kind":"module","name":"chat_module"}"#,
+            r#"{"kind":"operator","name":"ops"}"#,
+            r#"{"kind":"derived","parent":"rln_module","leaf":"ui"}"#,
+            r#"{"kind":"unknown"}"#,
+        ] {
+            let _guard = CallerGuard::push(bad);
+            let reply = RlnLezModuleImpl.use_network("devnet".to_owned());
+            let doc: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(doc["accepted"], serde_json::Value::Bool(false));
+            assert_eq!(doc["network"], serde_json::json!(""));
+            assert_eq!(doc["retry"], serde_json::Value::Bool(false));
+            assert_eq!(doc["source"], serde_json::json!(""));
+            assert!(
+                doc["detail"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("unauthorized_caller: "),
+                "caller {bad} got {reply}"
+            );
+        }
+
+        for ok in [
+            r#"{"kind":"module","name":"rln_module"}"#,
+            r#"{"kind":"host"}"#,
+        ] {
+            let _guard = CallerGuard::push(ok);
+            let reply = RlnLezModuleImpl.use_network("devnet".to_owned());
+            let doc: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            assert!(
+                !doc["detail"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("unauthorized_caller"),
+                "caller {ok} got {reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn register_member_refuses_foreign_or_invalid_payer_account_id() {
+        let own_hex = "cc".repeat(32);
+        let own_bytes = [0xcc; 32];
+        let own_b58 = crate::base58::encode32(&own_bytes);
+
+        assert!(check_payer_arg("", &own_hex).is_ok());
+        assert!(check_payer_arg("   ", &own_hex).is_ok());
+        assert!(check_payer_arg(&own_hex, &own_hex).is_ok());
+        assert!(check_payer_arg(&format!("0x{}", own_hex.to_ascii_uppercase()), &own_hex).is_ok());
+        assert!(check_payer_arg(&own_b58, &own_hex).is_ok());
+        assert!(check_payer_arg(&"ab".repeat(32), &own_hex).is_err());
+        assert!(check_payer_arg("not-an-account", &own_hex).is_err());
+        assert!(check_payer_arg(&own_hex, "").is_err());
+
+        let _guard = CallerGuard::push(r#"{"kind":"module","name":"rln_module"}"#);
+        for foreign in ["ab".repeat(32), "not-an-account".to_owned()] {
+            let reply = RlnLezModuleImpl.register_member(
+                String::new(),
+                foreign.clone(),
+                "01".repeat(32),
+                100,
+            );
+            assert_eq!(
+                reply,
+                r#"{"error":"unauthorized_payer: register_member only pays from the module's own payer"}"#,
+                "payer {foreign}"
+            );
+        }
     }
 
     #[test]
