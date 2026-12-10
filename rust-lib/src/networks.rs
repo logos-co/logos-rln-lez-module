@@ -45,29 +45,8 @@ pub(crate) struct Registry {
     )]
     pub(crate) deployment: String,
     pub(crate) config_account: String,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "identifies the deployment for whoever edits the table"
-        )
-    )]
     pub(crate) tree_id: String,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "identifies the deployment for whoever edits the table"
-        )
-    )]
     pub(crate) registration_program_id: String,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "identifies the deployment for whoever edits the table"
-        )
-    )]
     pub(crate) merkle_program_id: String,
 }
 
@@ -109,13 +88,23 @@ pub(crate) fn shipped() -> Vec<Network> {
     parse(TABLE_JSON).expect("networks.json")
 }
 
-pub(crate) fn network_of_config(config_hex: &str) -> Option<&'static Network> {
-    let config_hex = config_hex.trim().to_ascii_lowercase();
-    table().iter().find(|n| {
-        n.registries.iter().any(|r| {
-            base58::decode32(&r.config_account).is_some_and(|b| bytes_to_hex(&b) == config_hex)
-        })
+pub(crate) fn registry_of_config(
+    config_hex: &str,
+) -> Option<(&'static Network, &'static Registry)> {
+    let target = crate::hex::canonical_account_hex(config_hex)?;
+    table().iter().find_map(|n| {
+        n.registries
+            .iter()
+            .find(|r| {
+                base58::decode32(&r.config_account).is_some_and(|b| bytes_to_hex(&b) == target)
+            })
+            .map(|r| (n, r))
     })
+}
+
+#[cfg(test)]
+pub(crate) fn network_of_config(config_hex: &str) -> Option<&'static Network> {
+    registry_of_config(config_hex).map(|(network, _)| network)
 }
 
 pub(crate) fn known_references() -> Vec<&'static str> {
@@ -228,13 +217,21 @@ mod tests {
             );
             for r in &n.registries {
                 let hex = bytes_to_hex(&base58::decode32(&r.config_account).expect("base58"));
-                for config in [hex.clone(), hex.to_ascii_uppercase()] {
+                for config in [
+                    hex.clone(),
+                    hex.to_ascii_uppercase(),
+                    format!("0x{hex}"),
+                    r.config_account.clone(),
+                ] {
                     assert_eq!(
                         network_of_config(&config).map(|m| m.reference.as_str()),
                         Some(n.reference.as_str()),
                         "{}: {config}",
                         r.deployment
                     );
+                    let (net, reg) = registry_of_config(&config).expect("registry_of_config");
+                    assert_eq!(net.reference, n.reference);
+                    assert_eq!(reg.deployment, r.deployment);
                 }
             }
         }

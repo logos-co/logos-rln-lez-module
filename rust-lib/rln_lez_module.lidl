@@ -67,8 +67,18 @@
 ; v6.3.0 moves to LEZ v0.4.1, whose signatures are bound to the zone: it sends
 ; on no earlier chain, and no earlier version sends on a v0.4.1 chain. The
 ; surface, the wallet it writes and the network table are unchanged.
+; v6.3.1 hardens module authorization and registry verification:
+; - register_member only accepts callers rln_module,
+;   membership_allocation_module, or the host anchor (unauthorized_caller
+;   otherwise), and only pays from the module's own payer (non-empty
+;   payer_account_id must match it, or unauthorized_payer is returned).
+; - use_network only accepts rln_module or the host anchor.
+; - Chain-facing methods verify the config PDA invariant, verify listed
+;   registries against the table's registration_program_id, merkle_program_id,
+;   and tree_id, refuse unlisted configs on table-bound homes, and enforce
+;   optional LEZ_RLN_ALLOWED_PROGRAMS allowlist filtering.
 module rln_lez_module {
-  version "6.3.0"
+  version "6.3.1"
   description "RLN registry provider (LEZ chain reads + registration/funding txs)"
   category "blockchain"
 
@@ -99,8 +109,10 @@ module rln_lez_module {
   ; payer_account_id signs the tx, pays rate_limit x price_per_unit of NATIVE
   ; balance to the treasury, and pays the fee — one account, not the
   ; pre-4.0.0 (holding signs, LEZ_RLN_PAYER pays) pair. "" selects the
-  ; module's own payer; a caller paying on someone else's behalf names its
-  ; account, whose key this module's wallet must hold.
+  ; module's own payer; since 6.3.1 any non-empty value must resolve to that
+  ; same account (otherwise {"error":"unauthorized_payer: ..."}).
+  ; Since 6.3.1 only rln_module, membership_allocation_module, and the host
+  ; anchor may call register_member (otherwise {"error":"unauthorized_caller: ..."}).
   ; Since 5.1.0 a registration the program would refuse is not submitted:
   ; {"error":"<kind>: <reason>"} with kind invalid_commitment (zero, or not a BN254
   ; field element, read little-endian), invalid_rate_limit, registry_full,
@@ -190,7 +202,12 @@ module rln_lez_module {
   ;   reference, source "operator" — the network is not checked.
   ; Refusals are final (retry:false); `network` is the bound network on
   ; refusal, the accepted one otherwise. Chain-facing methods also refuse a
-  ; config account the table places on a network other than the bound one.
+  ; config account the table places on a network other than the bound one
+  ; (and since 6.3.1 table-bound homes refuse unlisted configs too, verify the
+  ; config PDA and listed program/merkle/tree IDs, and enforce optional
+  ; LEZ_RLN_ALLOWED_PROGRAMS).
+  ; Since 6.3.1 only rln_module and the host anchor may call use_network
+  ; (otherwise accepted:false with unauthorized_caller detail).
   method use_network(reference: tstr) -> tstr
 
   ; Since 4.2.0. The head fee market of the sequencer this module's wallet is
@@ -213,10 +230,13 @@ module rln_lez_module {
   ; "chain_head":N?}. status: "ok" | "not_deployed" (the config account holds
   ; no program state: a reset network, or a registry that never existed
   ; there) | "wrong_generation" (a config from another program version) |
-  ; "unexpected_layout" | "network_conflict" (the table places it on another
-  ; network than the wallet's) | "unreachable" (the sequencer gave no usable
-  ; answer) | "invalid" (not an account id). chain_head is the sequencer's last
-  ; block id: a low one next to "not_deployed" points at a reset.
+  ; "unexpected_layout" (also if config PDA or listed program/merkle/tree IDs
+  ; fail verification) | "network_conflict" (the table places it on another
+  ; network than the wallet's, a table-bound home sees an unlisted config, or
+  ; LEZ_RLN_ALLOWED_PROGRAMS refuses/fails to parse) | "unreachable" (the
+  ; sequencer gave no usable answer) | "invalid" (not an account id).
+  ; chain_head is the sequencer's last block id: a low one next to
+  ; "not_deployed" points at a reset.
   method check_registry(config_account_id: tstr) -> tstr
 
 }
