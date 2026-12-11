@@ -18,7 +18,8 @@
   outputs = inputs@{ self, logos-module-builder, ... }:
     let
       nixpkgs = logos-module-builder.inputs.nixpkgs;
-      systems = [ "aarch64-darwin" "x86_64-darwin" "aarch64-linux" "x86_64-linux" "x86_64-windows" ];
+      # No Windows build: logos-execution-zone's core library has none.
+      systems = [ "aarch64-darwin" "x86_64-darwin" "aarch64-linux" "x86_64-linux" ];
       forAllSystems = fn: nixpkgs.lib.genAttrs systems fn;
 
       module = logos-module-builder.lib.mkLogosModule {
@@ -38,7 +39,10 @@
         let m = module.packages.${system};
         in m // {
           rln_lez_module = m.default;
-        });
+        }) // {
+          # Windows keeps only the contract, as logos-libp2p-module #112 does.
+          x86_64-windows = { inherit (module.packages.x86_64-windows) lidl; };
+        };
 
       inherit (module) config;
 
