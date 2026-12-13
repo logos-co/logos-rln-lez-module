@@ -492,6 +492,15 @@ pub(crate) enum Binding {
     Recorded { network: String, source: Source },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HomeBinding {
+    Unresolved,
+    Awaiting,
+    Failed,
+    Operator,
+    Recorded { network: String, source: Source },
+}
+
 pub(crate) struct EnvView {
     pub(crate) sequencer: String,
     pub(crate) network: String,
@@ -871,6 +880,25 @@ pub(crate) fn bound_network() -> Option<String> {
             ..
         } => Some(network.clone()),
         _ => None,
+    }
+}
+
+pub(crate) fn home_binding() -> HomeBinding {
+    match &lock(&SELECTION).selection {
+        Selection::Unresolved => HomeBinding::Unresolved,
+        Selection::Awaiting(_) => HomeBinding::Awaiting,
+        Selection::Failed(_) => HomeBinding::Failed,
+        Selection::Bound {
+            binding: Binding::Operator,
+            ..
+        } => HomeBinding::Operator,
+        Selection::Bound {
+            binding: Binding::Recorded { network, source },
+            ..
+        } => HomeBinding::Recorded {
+            network: network.clone(),
+            source: *source,
+        },
     }
 }
 
