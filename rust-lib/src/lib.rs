@@ -867,6 +867,90 @@ fn spawn_register_watch(w: RegisterWatch) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResendReason {
+    /// `tx_included` returned `Some(true)` while the membership account is still absent.
+    IncludedReverted,
+    /// `tx_included` returned `Some(false)` for `REG_DROPPED_POLLS` consecutive polls.
+    NotIncluded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchAction {
+    Continue,
+    Resend(ResendReason),
+}
+
+fn watch_poll_step(included: Option<bool>, not_included: &mut u32) -> WatchAction {
+    match included {
+        Some(true) => {
+            *not_included = 0;
+            WatchAction::Resend(ResendReason::IncludedReverted)
+        }
+        Some(false) => {
+            *not_included += 1;
+            if *not_included < REG_DROPPED_POLLS {
+                WatchAction::Continue
+            } else {
+                *not_included = 0;
+                WatchAction::Resend(ResendReason::NotIncluded)
+            }
+        }
+        None => WatchAction::Continue,
+    }
+}
+
+fn resend_reason_log(who: &str, tx_hash: &str, reason: ResendReason) -> String {
+    match reason {
+        ResendReason::NotIncluded => format!(
+            "{who}: tx {tx_hash} not included after {REG_DROPPED_POLLS} polls — dropped at the \
+             door; re-sending"
+        ),
+        ResendReason::IncludedReverted => format!(
+            "{who}: tx {tx_hash} is in a block but registered nothing — it reverted; re-sending \
+             dated by chain time now"
+        ),
+    }
+}
+
+fn preflight_abort_log(who: &str, tx_hash: &str, reason: ResendReason, why: &str) -> String {
+    match reason {
+        ResendReason::NotIncluded => format!(
+            "{who}: tx {tx_hash} was not included and a re-send would fail preflight — not \
+             re-sending: {why}"
+        ),
+        ResendReason::IncludedReverted => {
+            format!("{who}: tx {tx_hash} reverted and a re-send would too — not re-sending: {why}")
+        }
+    }
+}
+
+fn is_nonce_already_pending(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("already pending") && lower.contains("nonce")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ResubmitOutcome<T> {
+    Submitted(T),
+    StillPendingInMempool,
+    Failed,
+}
+
+fn apply_resubmit_outcome<T>(
+    resubmits: &mut u32,
+    outcome: Result<T, &str>,
+) -> ResubmitOutcome<T> {
+    match outcome {
+        Ok(sent) => {
+            *resubmits += 1;
+            ResubmitOutcome::Submitted(sent)
+        }
+        Err(why) if is_nonce_already_pending(why) => ResubmitOutcome::StillPendingInMempool,
+        Err(_) => ResubmitOutcome::Failed,
+    }
+}
+
 fn register_watch(mut w: RegisterWatch) {
     const WHO: &str = "register_member(watch)";
     let deadline = Instant::now() + REG_IN_FLIGHT_TTL;
@@ -891,22 +975,10 @@ fn register_watch(mut w: RegisterWatch) {
             }
             return;
         }
-        match fee_state::tx_included(&w.tx_hash) {
-            Some(true) => not_included = 0,
-            Some(false) => {
-                not_included += 1;
-                if not_included < REG_DROPPED_POLLS {
-                    continue;
-                }
-                not_included = 0;
-                eprintln!(
-                    "{WHO}: tx {} not included after {REG_DROPPED_POLLS} polls — dropped at the door; \
-                     re-sending",
-                    w.tx_hash
-                );
-            }
-            None => continue,
-        }
+        let reason = match watch_poll_step(fee_state::tx_included(&w.tx_hash), &mut not_included) {
+            WatchAction::Continue => continue,
+            WatchAction::Resend(reason) => reason,
+        };
         if landed().is_some() {
             continue;
         }
@@ -921,29 +993,33 @@ fn register_watch(mut w: RegisterWatch) {
         if let Err(why) =
             preflight_register(&ctx, &plan, &w.id_commitment, w.rate_limit, &w.payer_hex)
         {
-            eprintln!(
-                "{WHO}: tx {} reverted and a re-send would too — not re-sending: {why}",
-                w.tx_hash
-            );
+            eprintln!("{}", preflight_abort_log(WHO, &w.tx_hash, reason, &why));
             reg_in_flight(|m| m.insert(w.reg_key, (RegisterReply::refused(why), Instant::now())));
             return;
         }
-        eprintln!(
-            "{WHO}: tx {} is in a block but registered nothing — it reverted; re-sending dated \
-             by chain time now",
-            w.tx_hash
-        );
-        resubmits += 1;
-        let send_result = match submit_register(
+        eprintln!("{}", resend_reason_log(WHO, &w.tx_hash, reason));
+        let send_attempt = submit_register(
             &ctx,
             &plan,
             &w.id_commitment,
             w.rate_limit,
             &w.payer_hex,
             WHO,
+        );
+        let send_result = match apply_resubmit_outcome(
+            &mut resubmits,
+            send_attempt.as_ref().map_err(String::as_str),
         ) {
-            Ok(r) => r,
-            Err(_) => continue,
+            ResubmitOutcome::Submitted(_) => send_attempt.expect("Ok branch"),
+            ResubmitOutcome::StillPendingInMempool => {
+                eprintln!(
+                    "{WHO}: tx {} is still pending in the sequencer mempool (nonce already \
+                     pending) — continuing to watch without counting a re-send",
+                    w.tx_hash
+                );
+                continue;
+            }
+            ResubmitOutcome::Failed => continue,
         };
         let reply = RegisterReply::pending(plan.next_leaf_index, w.rate_limit, Some(&send_result));
         w.tx_hash = send_result.into_tx_hash();
@@ -1898,6 +1974,77 @@ mod tests {
         assert_eq!(get_merkle_proofs_impl("cfg", "{}"), "");
         assert_eq!(get_merkle_proofs_impl("cfg", "[]"), "[]");
         assert_eq!(get_merkle_proofs_impl("cfg", "[\"x\"]"), "");
+    }
+
+    #[test]
+    fn register_watch_separates_not_included_from_included_reverted() {
+        let mut not_included = 0u32;
+        assert_eq!(watch_poll_step(None, &mut not_included), WatchAction::Continue);
+        assert_eq!(not_included, 0);
+
+        for expected in 1..REG_DROPPED_POLLS {
+            assert_eq!(
+                watch_poll_step(Some(false), &mut not_included),
+                WatchAction::Continue
+            );
+            assert_eq!(not_included, expected);
+        }
+        assert_eq!(
+            watch_poll_step(Some(false), &mut not_included),
+            WatchAction::Resend(ResendReason::NotIncluded)
+        );
+        assert_eq!(not_included, 0);
+
+        // Included-but-absent resets any accumulated not_included counter and selects IncludedReverted.
+        assert_eq!(
+            watch_poll_step(Some(false), &mut not_included),
+            WatchAction::Continue
+        );
+        assert_eq!(not_included, 1);
+        assert_eq!(
+            watch_poll_step(Some(true), &mut not_included),
+            WatchAction::Resend(ResendReason::IncludedReverted)
+        );
+        assert_eq!(not_included, 0);
+
+        let not_inc_msg = resend_reason_log("watch", "0xabc", ResendReason::NotIncluded);
+        assert!(not_inc_msg.contains("not included"));
+        assert!(!not_inc_msg.contains("is in a block"));
+        assert!(!not_inc_msg.contains("reverted"));
+
+        let rev_msg = resend_reason_log("watch", "0xabc", ResendReason::IncludedReverted);
+        assert!(rev_msg.contains("is in a block"));
+        assert!(rev_msg.contains("reverted"));
+
+        let preflight_not_inc =
+            preflight_abort_log("watch", "0xabc", ResendReason::NotIncluded, "full");
+        assert!(!preflight_not_inc.contains("reverted"));
+    }
+
+    #[test]
+    fn register_watch_only_counts_resubmits_on_success_and_detects_pending_nonce() {
+        let mut resubmits = 0u32;
+
+        // Sequencer reporting nonce already pending proves original tx is still in mempool.
+        let pending = apply_resubmit_outcome::<&str>(
+            &mut resubmits,
+            Err("Account 0x1234 nonce 7 is already pending in mempool"),
+        );
+        assert_eq!(pending, ResubmitOutcome::StillPendingInMempool);
+        assert_eq!(resubmits, 0);
+
+        // Generic send failure does not burn a resubmit either.
+        let failed = apply_resubmit_outcome::<&str>(
+            &mut resubmits,
+            Err("sequencer: the transaction was not accepted"),
+        );
+        assert_eq!(failed, ResubmitOutcome::Failed);
+        assert_eq!(resubmits, 0);
+
+        // Only a successful submit increments resubmits.
+        let sent = apply_resubmit_outcome(&mut resubmits, Ok("tx_new"));
+        assert_eq!(sent, ResubmitOutcome::Submitted("tx_new"));
+        assert_eq!(resubmits, 1);
     }
 
     #[test]
