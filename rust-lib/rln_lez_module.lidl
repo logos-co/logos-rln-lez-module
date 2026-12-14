@@ -1,7 +1,7 @@
 ; rln_lez_module — the LEZ RLN registry provider. The contract is the
 ; surface its two consumers use: the membership module's registry provider
-; (register_member / get_membership / get_registry_bounds / get_merkle_proofs
-; / get_valid_roots — see rust-lib/deps/ in the logos-rln-module repo) and anything that
+; (register_member / get_membership / get_registry_bounds — see rust-lib/deps/
+; in the logos-rln-module repo) and anything that
 ; needs to know whether the module can afford to register (wallet_status /
 ; get_native_balance). Identity and credential generation belong to the
 ; membership module, which keeps the secret in-module; this module never
@@ -67,47 +67,41 @@
 ; v6.3.0 moves to LEZ v0.4.1, whose signatures are bound to the zone: it sends
 ; on no earlier chain, and no earlier version sends on a v0.4.1 chain. The
 ; surface, the wallet it writes and the network table are unchanged.
-; v6.3.1: the same code as v6.3.0, released again so that it is signed.
-; v6.3.2 hardens module authorization and registry verification:
+; v6.3.1 hardens module authorization and registry verification:
 ; - register_member only accepts callers rln_module,
 ;   membership_allocation_module, or the host anchor (unauthorized_caller
 ;   otherwise), and only pays from the module's own payer (non-empty
 ;   payer_account_id must match it, or unauthorized_payer is returned).
 ; - use_network only accepts rln_module or the host anchor.
 ; - Chain-facing methods verify the config PDA invariant, verify listed
-;   registries against the table's registration_program_id, merkle_program_id,
-;   and tree_id, refuse unlisted configs on table-bound homes, and enforce
-;   optional LEZ_RLN_ALLOWED_PROGRAMS allowlist filtering.
-; - Optional LEZ_RLN_MAX_SESSION_REGISTRATIONS caps session submissions.
+;   registries against the table's registration_program_id and tree_id,
+;   refuse unlisted configs on table-bound homes, and enforce optional
+;   LEZ_RLN_ALLOWED_PROGRAMS allowlist filtering.
+; v7.0.0 talks to the RLN 0.5 registration program (rln-layouts 0.2.0), which
+; keeps no Merkle tree: it emits events, and the RLN zone builds the tree from
+; them. Removed: get_valid_roots and get_merkle_proofs (the zone serves roots
+; and proofs). register_member's tree_full refusal now reads the config's
+; next_index against 2^20 leaf indices. Changed layouts:
+; ConfigState is 136 bytes (no merkle_program_id; next_index @128, the leaf
+; counter), MembershipState is 96 bytes (leaf_index @56, holder @64); a config or
+; membership of any other size is refused, so no earlier registry is read. A
+; Register names no tree account and no merkle program. register_member's
+; leaf_index is the config's next_index; get_membership's is the membership's
+; own leaf_index. The network table entries lose merkle_program_id.
 module rln_lez_module {
-  version "6.3.2"
+  version "7.0.0"
   description "RLN registry provider (LEZ chain reads + registration/funding txs)"
   category "blockchain"
 
-  ; {"depth":N,"valid_roots":[…]} — the tree's configured depth and its
-  ; 32-byte lowercase-hex roots (current + non-zero history); "" on error.
-  ;
-  ; The depth is not decoration. A registry may be shallower than the prover's
-  ; circuit (ours is 9 against a depth-10 circuit), and a proof carries a root
-  ; lifted to the circuit's depth — so a consumer must lift these to compare
-  ; them at all. Reporting roots without the depth to lift them by is what let
-  ; a node reject proofs it had just generated itself. It costs nothing: the
-  ; depth is one byte of the tree main header this call already reads.
-  ; v3.0.0 and earlier answered a bare array.
-  method get_valid_roots(rln_account_id_hex: tstr) -> tstr
-
-  ; leaf_indices_json is a JSON array of leaf indices. Returns a compact
-  ; JSON array of proof objects, each augmented with "valid_roots", from a
-  ; stable tree snapshot (one read, "" when it failed); "[]" for an
-  ; empty index list, "" on error.
-  method get_merkle_proofs(config_account_id: tstr, leaf_indices_json: tstr) -> tstr
-
   ; Idempotent on-chain registration. Existing membership PDA →
-  ; {"already_registered":true,"leaf_index":N}; otherwise submits the
-  ; Register tx and returns {"leaf_index":N,"pending":true,"rate_limit":N,
-  ; "tx_result":s}
-  ; without waiting for confirmation; "" on error. leaf_index is a pre-submit
-  ; ESTIMATE (the tree assigns the slot); get_membership reports the real one.
+  ; {"already_registered":true,"leaf_index":N} (the membership's own
+  ; leaf_index); otherwise submits the Register tx and returns
+  ; {"leaf_index":N,"pending":true,"rate_limit":N,"tx_result":s}
+  ; without waiting for confirmation; "" on error. That leaf_index is the
+  ; config's next_index read before sending: the index this registration takes
+  ; if it is the next one included. The program assigns the index when the
+  ; transaction runs, so a registration included before it moves it;
+  ; get_membership reports the one it got.
   ; payer_account_id signs the tx, pays rate_limit x price_per_unit of NATIVE
   ; balance to the treasury, and pays the fee — one account, not the
   ; pre-4.0.0 (holding signs, LEZ_RLN_PAYER pays) pair. "" selects the
@@ -118,7 +112,7 @@ module rln_lez_module {
   ; Since 5.1.0 a registration the program would refuse is not submitted:
   ; {"error":"<kind>: <reason>"} with kind invalid_commitment (zero, or not a BN254
   ; field element, read little-endian), invalid_rate_limit, registry_full,
-  ; tree_full, insufficient_balance (price + fee reserve at the next base
+  ; insufficient_balance (price + fee reserve at the next base
   ; fee ceiling) or, since 6.0.0, treasury_missing (the registry's treasury
   ; account does not exist on the chain; lez-rln's run_setup seeds it). ""
   ; stays the answer for a config or chain read that failed. A send the wallet
@@ -148,7 +142,8 @@ module rln_lez_module {
   ; "" on error (including a chain-time read failure). clock_timestamp (the
   ; head block's timestamp; the key predates 6.0.0) and
   ; grace_period_start_timestamp are MILLISECONDS; grace_period_duration is
-  ; SECONDS.
+  ; SECONDS. leaf_index is read from the membership state (since 7.0.0): the
+  ; leaf the program assigned it, which the RLN zone's tree holds it at.
   method get_membership(config_account_id: tstr, id_commitment_hex: tstr) -> tstr
 
   ; Registry-declared registration bounds: the registry's own rate-limit

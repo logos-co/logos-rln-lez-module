@@ -11,15 +11,13 @@
           "deployment": "devnet-0.4-relay",
           "config_account": "GZFUHLEcsGeQFXHeKJGGGWXU1meq385vXGYqnQttW26P",
           "tree_id": "1902c28c9b3e2072224c4c9954b524985da6f97ab591c4a036ecb47d6c1def55",
-          "registration_program_id": "a59918a2ca602e2971da5a3479e34b7b5da5b71ad82fe1a6cab527e1db15a84c",
-          "merkle_program_id": "62cdc436a2a48065402f2da8f0a75ec332dc9fc1ab53fca0ce6d291b1cd3c6eb"
+          "registration_program_id": "a59918a2ca602e2971da5a3479e34b7b5da5b71ad82fe1a6cab527e1db15a84c"
         },
         {
           "deployment": "devnet-0.4-mix",
           "config_account": "3eZZ7jwyqZkv3y2x6sYXfbTkn2jkYMMNzEbgTmAWsNi8",
           "tree_id": "057fcf9427cb19fb7c0947136a9a9ef2099c32bbda7f14b44fc785882c3d629f",
-          "registration_program_id": "a59918a2ca602e2971da5a3479e34b7b5da5b71ad82fe1a6cab527e1db15a84c",
-          "merkle_program_id": "62cdc436a2a48065402f2da8f0a75ec332dc9fc1ab53fca0ce6d291b1cd3c6eb"
+          "registration_program_id": "a59918a2ca602e2971da5a3479e34b7b5da5b71ad82fe1a6cab527e1db15a84c"
         }
       ]
     }

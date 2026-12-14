@@ -145,29 +145,10 @@ fn fetch_shard_quiet(account_id: &[u8; 32], program: &[u8; 32]) -> Option<Vec<u8
     }
 }
 
-fn fetch_shard(account_id: &[u8; 32], program: &[u8; 32], who: &str) -> Option<Vec<u8>> {
-    match fetch_shard_tri_state(account_id, program) {
-        FetchOutcome::Present(data) => Some(data),
-        FetchOutcome::Absent => {
-            eprintln!(
-                "{who}: {} holds no state of program {}",
-                bytes_to_hex(account_id),
-                bytes_to_hex(program)
-            );
-            None
-        }
-        FetchOutcome::Error => {
-            eprintln!("{who}: reading {} failed", bytes_to_hex(account_id));
-            None
-        }
-    }
-}
-
 struct RlnConfigContext {
     config_account: [u8; 32],
     config_data: Vec<u8>,
     registration_program: [u8; 32],
-    merkle_program: [u8; 32],
 }
 
 #[derive(Debug)]
@@ -244,8 +225,6 @@ fn config_context(config: &[u8; 32]) -> Result<RlnConfigContext, RegistryProblem
             ),
         ));
     }
-    let merkle_program =
-        native::config_field_32(&config_data, native::CONFIG_OFFSET_MERKLE_PROGRAM_ID);
     let allowed_env = match std::env::var("LEZ_RLN_ALLOWED_PROGRAMS") {
         Ok(val) => Some(val),
         Err(std::env::VarError::NotPresent) => None,
@@ -259,7 +238,6 @@ fn config_context(config: &[u8; 32]) -> Result<RlnConfigContext, RegistryProblem
     verify_config_context(
         config,
         &registration_program,
-        &merkle_program,
         &config_data,
         expected,
         allowed_env.as_deref(),
@@ -268,7 +246,6 @@ fn config_context(config: &[u8; 32]) -> Result<RlnConfigContext, RegistryProblem
         config_account: *config,
         config_data,
         registration_program,
-        merkle_program,
     })
 }
 
@@ -319,7 +296,6 @@ fn validate_config_for_binding(
 fn validate_program_allowlist(
     raw_env: Option<&str>,
     registration_program: &[u8; 32],
-    merkle_program: &[u8; 32],
 ) -> Result<(), RegistryProblem> {
     let Some(raw) = raw_env else {
         return Ok(());
@@ -339,54 +315,24 @@ fn validate_program_allowlist(
                 format!("LEZ_RLN_ALLOWED_PROGRAMS contains an empty entry in '{raw}'"),
             ));
         }
-        if let Some((reg_raw, merkle_raw)) = entry.split_once(':') {
-            let (reg_str, merkle_str) = (reg_raw.trim(), merkle_raw.trim());
-            let Some(reg) = (!reg_str.is_empty())
-                .then(|| hex::account_id_bytes(reg_str))
-                .flatten()
-            else {
-                return Err(RegistryProblem::new(
-                    "network_conflict",
-                    format!(
-                        "LEZ_RLN_ALLOWED_PROGRAMS entry '{entry}' has an invalid registration program id"
-                    ),
-                ));
-            };
-            let Some(merkle) = (!merkle_str.is_empty())
-                .then(|| hex::account_id_bytes(merkle_str))
-                .flatten()
-            else {
-                return Err(RegistryProblem::new(
-                    "network_conflict",
-                    format!(
-                        "LEZ_RLN_ALLOWED_PROGRAMS entry '{entry}' has an invalid merkle program id"
-                    ),
-                ));
-            };
-            allowed.push((reg, Some(merkle)));
-        } else {
-            let Some(reg) = hex::account_id_bytes(entry) else {
-                return Err(RegistryProblem::new(
-                    "network_conflict",
-                    format!(
-                        "LEZ_RLN_ALLOWED_PROGRAMS entry '{entry}' is not a valid 32-byte program id"
-                    ),
-                ));
-            };
-            allowed.push((reg, None));
-        }
+        let Some(reg) = hex::account_id_bytes(entry) else {
+            return Err(RegistryProblem::new(
+                "network_conflict",
+                format!(
+                    "LEZ_RLN_ALLOWED_PROGRAMS entry '{entry}' is not a valid 32-byte program id"
+                ),
+            ));
+        };
+        allowed.push(reg);
     }
-    if allowed.iter().any(|(reg, merkle)| {
-        reg == registration_program && merkle.is_none_or(|m| m == *merkle_program)
-    }) {
+    if allowed.iter().any(|reg| reg == registration_program) {
         Ok(())
     } else {
         Err(RegistryProblem::new(
             "network_conflict",
             format!(
-                "programs (registration {}, merkle {}) are not allowed by LEZ_RLN_ALLOWED_PROGRAMS",
+                "registration program {} is not allowed by LEZ_RLN_ALLOWED_PROGRAMS",
                 bytes_to_hex(registration_program),
-                bytes_to_hex(merkle_program)
             ),
         ))
     }
@@ -395,7 +341,6 @@ fn validate_program_allowlist(
 fn verify_config_context(
     config: &[u8; 32],
     registration_program: &[u8; 32],
-    merkle_program: &[u8; 32],
     config_data: &[u8],
     expected: Option<&networks::Registry>,
     allowed_env: Option<&str>,
@@ -432,18 +377,6 @@ fn verify_config_context(
                 ),
             ));
         }
-        let expected_merkle = parse_expected("merkle_program_id", &expected.merkle_program_id)?;
-        if *merkle_program != expected_merkle {
-            return Err(RegistryProblem::new(
-                "unexpected_layout",
-                format!(
-                    "config account {} references merkle program {}, expected listed {}",
-                    bytes_to_hex(config),
-                    bytes_to_hex(merkle_program),
-                    bytes_to_hex(&expected_merkle)
-                ),
-            ));
-        }
         let expected_tree_id = parse_expected("tree_id", &expected.tree_id)?;
         let actual_tree_id =
             native::config_field_32(config_data, native::CONFIG_OFFSET_TREE_ID);
@@ -459,7 +392,7 @@ fn verify_config_context(
             ));
         }
     }
-    validate_program_allowlist(allowed_env, registration_program, merkle_program)
+    validate_program_allowlist(allowed_env, registration_program)
 }
 
 fn check_caller(allowed_modules: &[&str], method: &str) -> Result<(), String> {
@@ -581,21 +514,7 @@ fn derive_register_plan(
     id_commitment: &[u8; 32],
     who: &str,
 ) -> Option<RlnRegisterPlan> {
-    let tree_main = match native::tree_main_account_id(&ctx.config_data, &ctx.registration_program)
-    {
-        Ok(id) => id,
-        Err(e) => {
-            eprintln!("{who}: derive tree main failed: {e}");
-            return None;
-        }
-    };
-    let tree_main_data = fetch_shard(&tree_main, &ctx.merkle_program, who)?;
-    match native::register_plan(
-        &ctx.config_data,
-        &tree_main_data,
-        &ctx.registration_program,
-        id_commitment,
-    ) {
+    match native::register_plan(&ctx.config_data, &ctx.registration_program, id_commitment) {
         Ok(plan) => {
             if plan.config_account_id != ctx.config_account {
                 eprintln!(
@@ -623,71 +542,6 @@ fn chain_time_ms(who: &str) -> Option<u64> {
 }
 
 const CHAIN_TIME_SLACK_MS: u64 = 5_000;
-
-fn membership_leaf_index(
-    ctx: &RlnConfigContext,
-    membership: &rln_layouts::MembershipState,
-    who: &str,
-) -> Option<u64> {
-    let tree = fetch_tree_shard(ctx, who)?;
-    let Some(leaf) = native::registration_leaf(&membership.id_commitment, membership.rate_limit)
-    else {
-        eprintln!("{who}: the membership's id_commitment is not a field element");
-        return None;
-    };
-    let found = native::find_leaf_index(&tree, &leaf);
-    if found.is_none() {
-        eprintln!("{who}: the tree holds no leaf for this membership");
-    }
-    found
-}
-
-fn fetch_tree_shard(ctx: &RlnConfigContext, who: &str) -> Option<Vec<u8>> {
-    let main = match native::tree_main_account_id(&ctx.config_data, &ctx.registration_program) {
-        Ok(id) => id,
-        Err(e) => {
-            eprintln!("{who}: derive tree main failed: {e}");
-            return None;
-        }
-    };
-    fetch_shard(&main, &ctx.merkle_program, who)
-}
-
-fn roots_to_json_array(roots: &[[u8; 32]]) -> serde_json::Value {
-    serde_json::Value::Array(
-        roots
-            .iter()
-            .map(|r| serde_json::Value::String(bytes_to_hex(r)))
-            .collect(),
-    )
-}
-
-#[derive(serde::Serialize)]
-struct ProofWithRoots<'a> {
-    depth: u32,
-    leaf: &'a str,
-    leaf_index: u64,
-    path_elements: &'a [String],
-    path_indices: &'a [u8],
-    root: &'a str,
-    valid_roots: &'a serde_json::Value,
-}
-
-fn proofs_with_roots_json(proofs: &[native::ProofJson], roots_array: &serde_json::Value) -> String {
-    let augmented: Vec<ProofWithRoots<'_>> = proofs
-        .iter()
-        .map(|p| ProofWithRoots {
-            depth: p.depth,
-            leaf: &p.leaf,
-            leaf_index: p.leaf_index,
-            path_elements: &p.path_elements,
-            path_indices: &p.path_indices,
-            root: &p.root,
-            valid_roots: roots_array,
-        })
-        .collect();
-    serde_json::to_string(&augmented).unwrap_or_default()
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Yes;
@@ -785,7 +639,6 @@ fn submit_register(
                 seed: rln_layouts::membership_seed(&plan.tree_id, id_commitment),
             },
         ),
-        mention(plan.tree_main_account_id, plan.merkle_program_id, NoSign),
         mention(payer, NATIVE_TOKEN_PROGRAM, Signer),
         mention(plan.treasury_account_id, NATIVE_TOKEN_PROGRAM, NoSign),
     ];
@@ -814,12 +667,7 @@ fn preflight_register(
     rate_limit: u64,
     payer_hex: &str,
 ) -> Result<(), String> {
-    native::check_register(
-        &ctx.config_data,
-        plan.next_leaf_index,
-        id_commitment,
-        rate_limit,
-    )?;
+    native::check_register(&ctx.config_data, id_commitment, rate_limit)?;
     if let wallet::AccountRead::Absent = wallet::read_account(&plan.treasury_account_id) {
         return Err(format!(
             "treasury_missing: the registry's treasury {} does not exist on this chain; run_setup \
@@ -969,10 +817,7 @@ fn register_watch(mut w: RegisterWatch) {
                 .and_then(|data| native::decode_membership(&data).ok())
         };
         if let Some(m) = landed() {
-            match membership_leaf_index(&ctx, &m, WHO) {
-                Some(leaf) => eprintln!("{WHO}: registered at leaf {leaf}"),
-                None => eprintln!("{WHO}: registered"),
-            }
+            eprintln!("{WHO}: registered at leaf {}", m.leaf_index);
             return;
         }
         let reason = match watch_poll_step(fee_state::tx_included(&w.tx_hash), &mut not_included) {
@@ -1032,82 +877,6 @@ fn register_watch(mut w: RegisterWatch) {
     );
 }
 
-fn get_valid_roots_impl(rln_account_id_hex: &str) -> String {
-    let Some(ctx) = resolve_config_context(rln_account_id_hex, "get_valid_roots") else {
-        return String::new();
-    };
-
-    let Some(main_data) = fetch_tree_shard(&ctx, "get_valid_roots") else {
-        return String::new();
-    };
-
-    let roots = match native::get_valid_roots(&main_data) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("get_valid_roots: valid_roots_from_main failed: {e}");
-            return String::new();
-        }
-    };
-
-    let depth = match native::tree_depth(&main_data) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("get_valid_roots: tree depth unreadable: {e}");
-            return String::new();
-        }
-    };
-
-    serde_json::json!({ "depth": depth, "valid_roots": roots_to_json_array(&roots) }).to_string()
-}
-
-fn get_merkle_proofs_impl(config_account_id: &str, leaf_indices_json: &str) -> String {
-    let indices_doc = serde_json::from_str::<serde_json::Value>(leaf_indices_json).ok();
-    let Some(indices_array) = indices_doc.as_ref().and_then(|v| v.as_array()) else {
-        eprintln!("get_merkle_proofs: leaf_indices_json is not a JSON array");
-        return String::new();
-    };
-    if indices_array.is_empty() {
-        return "[]".to_string();
-    }
-    let mut leaf_indices: Vec<u64> = Vec::with_capacity(indices_array.len());
-    for val in indices_array {
-        if !val.is_number() {
-            eprintln!("get_merkle_proofs: leaf index is not a number");
-            return String::new();
-        }
-        let idx = val
-            .as_u64()
-            .or_else(|| val.as_i64().map(|v| v as u64))
-            .or_else(|| val.as_f64().map(|v| v as u64))
-            .unwrap_or(0);
-        leaf_indices.push(idx);
-    }
-
-    let Some(ctx) = resolve_config_context(config_account_id, "get_merkle_proofs") else {
-        return String::new();
-    };
-
-    let Some(main_data) = fetch_tree_shard(&ctx, "get_merkle_proofs") else {
-        return String::new();
-    };
-    let roots = match native::get_valid_roots(&main_data) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("get_merkle_proofs: valid_roots failed: {e}");
-            return String::new();
-        }
-    };
-    let proofs = match native::merkle_proofs_exec(&main_data, &leaf_indices) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("get_merkle_proofs: merkle_proofs_exec failed: {e}");
-            return String::new();
-        }
-    };
-
-    proofs_with_roots_json(&proofs, &roots_to_json_array(&roots))
-}
-
 #[derive(Default)]
 struct RlnLezModuleImpl;
 
@@ -1148,14 +917,6 @@ impl RlnLezModule for RlnLezModuleImpl {
 
     fn on_context_ready(&self, ctx: &RustModuleContext) {
         wallet::spawn_bring_up(&ctx.instance_persistence_path);
-    }
-
-    fn get_valid_roots(&self, rln_account_id_hex: String) -> String {
-        get_valid_roots_impl(&rln_account_id_hex)
-    }
-
-    fn get_merkle_proofs(&self, config_account_id: String, leaf_indices_json: String) -> String {
-        get_merkle_proofs_impl(&config_account_id, &leaf_indices_json)
     }
 
     fn register_member(
@@ -1208,15 +969,13 @@ impl RlnLezModule for RlnLezModuleImpl {
             fetch_shard_quiet(&plan.membership_account_id, &ctx.registration_program)
                 .and_then(|existing| native::decode_membership(&existing).ok())
         {
-            let Some(leaf) = membership_leaf_index(&ctx, &membership, "register_member") else {
-                return String::new();
-            };
             eprintln!(
-                "register_member: membership already exists at leaf {leaf} — skipping resubmit"
+                "register_member: membership already exists at leaf {} — skipping resubmit",
+                membership.leaf_index
             );
             return RegisterReply::AlreadyRegistered {
                 already_registered: Yes,
-                leaf_index: leaf,
+                leaf_index: membership.leaf_index,
             }
             .to_json();
         }
@@ -1335,15 +1094,12 @@ impl RlnLezModule for RlnLezModuleImpl {
         let Some(now_ms) = chain_time_ms("get_membership") else {
             return String::new();
         };
-        let Some(leaf_index) = membership_leaf_index(&ctx, &membership, "get_membership") else {
-            return String::new();
-        };
 
         serde_json::json!({
             "clock_timestamp": now_ms,
             "grace_period_duration": membership.grace_period_duration_sec,
             "grace_period_start_timestamp": membership.grace_period_start_timestamp_ms,
-            "leaf_index": leaf_index as i64,
+            "leaf_index": membership.leaf_index as i64,
             "rate_limit": membership.rate_limit as i64,
             "registered": true,
             "state": native::membership_status(
@@ -1511,80 +1267,6 @@ mod tests {
     }
 
     #[test]
-    fn augmented_proofs_match_json_roundtrip() {
-        let proofs = vec![native::ProofJson {
-            leaf: "aa".repeat(32),
-            root: "bb".repeat(32),
-            leaf_index: 5,
-            depth: 2,
-            path_elements: vec!["cc".repeat(32), "dd".repeat(32)],
-            path_indices: vec![1, 0],
-        }];
-        let roots_array = roots_to_json_array(&[[0xEE; 32]]);
-
-        let legacy_json = serde_json::to_string(&proofs).unwrap();
-        let legacy_parsed = serde_json::from_str::<serde_json::Value>(&legacy_json)
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        let legacy: Vec<serde_json::Value> = legacy_parsed
-            .into_iter()
-            .map(|p| {
-                let mut obj = p.as_object().cloned().unwrap_or_default();
-                obj.insert("valid_roots".to_string(), roots_array.clone());
-                serde_json::Value::Object(obj)
-            })
-            .collect();
-        let legacy_str = serde_json::Value::Array(legacy).to_string();
-
-        let current_str = proofs_with_roots_json(&proofs, &roots_array);
-        assert_eq!(current_str, legacy_str);
-        assert!(current_str.starts_with("[{\"depth\":2,\"leaf\":\"aa"));
-        assert!(current_str.contains("\"root\":\"bb"));
-        let expected_tail = format!("\"valid_roots\":[\"{}\"]}}]", "ee".repeat(32));
-        assert!(current_str.ends_with(&expected_tail));
-    }
-
-    #[test]
-    fn several_augmented_proofs_serialize_to_the_wire_text() {
-        let proof =
-            |leaf: &str, root: &str, leaf_index, depth, elements: &[&str], indices: &[u8]| {
-                native::ProofJson {
-                    leaf: leaf.into(),
-                    root: root.into(),
-                    leaf_index,
-                    depth,
-                    path_elements: elements.iter().map(|e| (*e).to_owned()).collect(),
-                    path_indices: indices.to_vec(),
-                }
-            };
-        let proofs = vec![
-            proof("a1", "r1", 0, 1, &["p1", "p2"], &[1, 0]),
-            proof("a\"2\\", "r2", u64::MAX, u32::MAX, &[], &[]),
-            proof("é\u{1}", "", 7, 3, &["x"], &[255]),
-        ];
-        let roots_array = serde_json::json!(["e1", "e2"]);
-        let current = proofs_with_roots_json(&proofs, &roots_array);
-        assert_eq!(
-            current,
-            r#"[{"depth":1,"leaf":"a1","leaf_index":0,"path_elements":["p1","p2"],"path_indices":[1,0],"root":"r1","valid_roots":["e1","e2"]},{"depth":4294967295,"leaf":"a\"2\\","leaf_index":18446744073709551615,"path_elements":[],"path_indices":[],"root":"r2","valid_roots":["e1","e2"]},{"depth":3,"leaf":"é\u0001","leaf_index":7,"path_elements":["x"],"path_indices":[255],"root":"","valid_roots":["e1","e2"]}]"#
-        );
-        let roundtrip: Vec<serde_json::Value> = proofs
-            .iter()
-            .map(|p| {
-                let mut obj = match serde_json::to_value(p).unwrap() {
-                    serde_json::Value::Object(obj) => obj,
-                    other => panic!("a proof serializes to an object, got {other}"),
-                };
-                obj.insert("valid_roots".to_owned(), roots_array.clone());
-                serde_json::Value::Object(obj)
-            })
-            .collect();
-        assert_eq!(current, serde_json::Value::Array(roundtrip).to_string());
-        assert_eq!(proofs_with_roots_json(&[], &roots_array), "[]");
-    }
-
-    #[test]
     fn a_listed_config_on_another_network_is_refused() {
         let devnet_config = "7ea2a06b82c6df6f699e34fbdef72feaacd8ff1881f3d118909a73ceaf673e95";
         let unlisted_config = "ab".repeat(32);
@@ -1648,9 +1330,8 @@ mod tests {
         }
     }
 
-    fn make_test_config_bytes(merkle_program: [u8; 32], tree_id: [u8; 32]) -> Vec<u8> {
+    fn make_test_config_bytes(tree_id: [u8; 32]) -> Vec<u8> {
         let cfg = rln_layouts::ConfigState {
-            merkle_program_id: merkle_program,
             tree_id,
             price_per_unit: 1_000,
             treasury_account_id: [0x33; 32],
@@ -1661,17 +1342,17 @@ mod tests {
             grace_period_duration_for_new_memberships_sec: 10,
             min_rate_limit: 10,
             max_rate_limit: 1_000,
+            next_index: 0,
         };
         borsh::to_vec(&cfg).unwrap()
     }
 
     #[test]
-    fn listed_config_program_merkle_and_tree_ids_are_verified() {
+    fn listed_config_program_and_tree_ids_are_verified() {
         let reg = &networks::network("devnet").unwrap().registries[0];
         let expected_reg = hex::account_id_bytes(&reg.registration_program_id).unwrap();
-        let expected_merkle = hex::account_id_bytes(&reg.merkle_program_id).unwrap();
         let expected_tree = hex::account_id_bytes(&reg.tree_id).unwrap();
-        let good_data = make_test_config_bytes(expected_merkle, expected_tree);
+        let good_data = make_test_config_bytes(expected_tree);
         let good_config = native::config_account_id(&good_data, &expected_reg).unwrap();
         assert_eq!(
             Some(good_config),
@@ -1681,7 +1362,6 @@ mod tests {
         assert!(verify_config_context(
             &good_config,
             &expected_reg,
-            &expected_merkle,
             &good_data,
             Some(reg),
             None,
@@ -1693,7 +1373,6 @@ mod tests {
         let err = verify_config_context(
             &forged_reg_config,
             &wrong_reg,
-            &expected_merkle,
             &good_data,
             Some(reg),
             None,
@@ -1702,27 +1381,12 @@ mod tests {
         assert_eq!(err.status, "unexpected_layout");
         assert!(err.detail.contains("registration program"));
 
-        let wrong_merkle = [0xBB; 32];
-        let wrong_merkle_data = make_test_config_bytes(wrong_merkle, expected_tree);
-        let err = verify_config_context(
-            &good_config,
-            &expected_reg,
-            &wrong_merkle,
-            &wrong_merkle_data,
-            Some(reg),
-            None,
-        )
-        .unwrap_err();
-        assert_eq!(err.status, "unexpected_layout");
-        assert!(err.detail.contains("merkle program"));
-
         let wrong_tree = [0xCC; 32];
-        let wrong_tree_data = make_test_config_bytes(expected_merkle, wrong_tree);
+        let wrong_tree_data = make_test_config_bytes(wrong_tree);
         let forged_tree_config = native::config_account_id(&wrong_tree_data, &expected_reg).unwrap();
         let err = verify_config_context(
             &forged_tree_config,
             &expected_reg,
-            &expected_merkle,
             &wrong_tree_data,
             Some(reg),
             None,
@@ -1735,30 +1399,13 @@ mod tests {
     #[test]
     fn config_account_pda_mismatch_is_refused() {
         let reg_prog = [0x11; 32];
-        let merkle_prog = [0x22; 32];
         let tree_id = [0x33; 32];
-        let data = make_test_config_bytes(merkle_prog, tree_id);
+        let data = make_test_config_bytes(tree_id);
         let derived = native::config_account_id(&data, &reg_prog).unwrap();
-        assert!(verify_config_context(
-            &derived,
-            &reg_prog,
-            &merkle_prog,
-            &data,
-            None,
-            None,
-        )
-        .is_ok());
+        assert!(verify_config_context(&derived, &reg_prog, &data, None, None).is_ok());
 
         let wrong_config = [0x99; 32];
-        let err = verify_config_context(
-            &wrong_config,
-            &reg_prog,
-            &merkle_prog,
-            &data,
-            None,
-            None,
-        )
-        .unwrap_err();
+        let err = verify_config_context(&wrong_config, &reg_prog, &data, None, None).unwrap_err();
         assert_eq!(err.status, "unexpected_layout");
         assert_eq!(err.detail, "config account does not match derived config PDA");
     }
@@ -1766,16 +1413,14 @@ mod tests {
     #[test]
     fn program_allowlist_validates_entries_and_fails_closed() {
         let reg_prog = [0x11; 32];
-        let merkle_prog = [0x22; 32];
         let other_prog = [0x44; 32];
         let reg_hex = bytes_to_hex(&reg_prog);
-        let merkle_hex = bytes_to_hex(&merkle_prog);
         let other_hex = bytes_to_hex(&other_prog);
         let reg_b58 = crate::base58::encode32(&reg_prog);
-        let data = make_test_config_bytes(merkle_prog, [0x33; 32]);
+        let data = make_test_config_bytes([0x33; 32]);
         let config = native::config_account_id(&data, &reg_prog).unwrap();
 
-        assert!(verify_config_context(&config, &reg_prog, &merkle_prog, &data, None, None).is_ok());
+        assert!(verify_config_context(&config, &reg_prog, &data, None, None).is_ok());
 
         for bad in [
             "",
@@ -1783,49 +1428,25 @@ mod tests {
             "not-a-program",
             &format!("{reg_hex},not-a-program"),
             &format!("{reg_hex},"),
-            &format!("{reg_hex}:"),
-            &format!(":{merkle_hex}"),
-            &format!("{reg_hex}:{merkle_hex}:extra"),
         ] {
-            let err = validate_program_allowlist(Some(bad), &reg_prog, &merkle_prog).unwrap_err();
+            let err = validate_program_allowlist(Some(bad), &reg_prog).unwrap_err();
             assert_eq!(err.status, "network_conflict", "input: {bad:?}");
         }
 
-        assert!(validate_program_allowlist(Some(&reg_hex), &reg_prog, &merkle_prog).is_ok());
+        assert!(validate_program_allowlist(Some(&reg_hex), &reg_prog).is_ok());
         assert!(
-            validate_program_allowlist(Some(&format!("0x{}", reg_hex.to_ascii_uppercase())), &reg_prog, &other_prog)
+            validate_program_allowlist(Some(&format!("0x{}", reg_hex.to_ascii_uppercase())), &reg_prog)
                 .is_ok()
         );
-        assert!(validate_program_allowlist(Some(&reg_b58), &reg_prog, &merkle_prog).is_ok());
-        assert!(validate_program_allowlist(
-            Some(&format!("{other_hex},{reg_hex}:{merkle_hex}")),
-            &reg_prog,
-            &merkle_prog,
-        )
-        .is_ok());
+        assert!(validate_program_allowlist(Some(&reg_b58), &reg_prog).is_ok());
+        assert!(validate_program_allowlist(Some(&format!("{other_hex},{reg_hex}")), &reg_prog).is_ok());
 
-        let mismatch_reg = validate_program_allowlist(Some(&other_hex), &reg_prog, &merkle_prog)
-            .unwrap_err();
+        let mismatch_reg = validate_program_allowlist(Some(&other_hex), &reg_prog).unwrap_err();
         assert_eq!(mismatch_reg.status, "network_conflict");
-
-        let mismatch_merkle = validate_program_allowlist(
-            Some(&format!("{reg_hex}:{other_hex}")),
-            &reg_prog,
-            &merkle_prog,
-        )
-        .unwrap_err();
-        assert_eq!(mismatch_merkle.status, "network_conflict");
         assert_eq!(
-            verify_config_context(
-                &config,
-                &reg_prog,
-                &merkle_prog,
-                &data,
-                None,
-                Some(&other_hex),
-            )
-            .unwrap_err()
-            .status,
+            verify_config_context(&config, &reg_prog, &data, None, Some(&other_hex))
+                .unwrap_err()
+                .status,
             "network_conflict"
         );
     }
@@ -1966,14 +1587,6 @@ mod tests {
                 "payer {foreign}"
             );
         }
-    }
-
-    #[test]
-    fn merkle_proofs_input_validation_shortcircuits() {
-        assert_eq!(get_merkle_proofs_impl("cfg", "notjson"), "");
-        assert_eq!(get_merkle_proofs_impl("cfg", "{}"), "");
-        assert_eq!(get_merkle_proofs_impl("cfg", "[]"), "[]");
-        assert_eq!(get_merkle_proofs_impl("cfg", "[\"x\"]"), "");
     }
 
     #[test]

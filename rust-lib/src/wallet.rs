@@ -29,7 +29,12 @@ const PAYER_FILE: &str = "payer.json";
 
 const READY_WAIT: Duration = Duration::from_secs(30);
 
-pub(crate) const GAS_LIMIT: u64 = 10_000_000;
+/// The wallet's `gas_limit` (wallet_config.json): the budget a public send is
+/// simulated within and the most it may declare. A send declares the cycles it
+/// measures plus the wallet's margin (25%), at most this. The pre-send balance
+/// check reserves this whole budget. It must stay above the heaviest call with
+/// margin: on the 0.5 guest, Slash measures 641,956 cycles (802,445 declared).
+pub(crate) const GAS_LIMIT: u64 = 2_000_000;
 
 #[allow(unsafe_code, reason = "core_ffi C-ABI declarations")]
 mod ffi {
