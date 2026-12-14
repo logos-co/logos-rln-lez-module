@@ -1,6 +1,9 @@
 const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 pub(crate) fn decode32(input: &str) -> Option<[u8; 32]> {
+    if input.is_empty() {
+        return None;
+    }
     let mut bytes: Vec<u8> = vec![0];
     for c in input.chars() {
         let value = ALPHABET.iter().position(|&b| b as char == c)? as u32;
@@ -95,6 +98,11 @@ mod tests {
             s.replace_range(0..1, bad);
             assert!(decode32(&s).is_none(), "{bad} should not decode");
         }
+    }
+
+    #[test]
+    fn empty_string_is_rejected() {
+        assert_eq!(decode32(""), None);
     }
 
     #[test]

@@ -1,10 +1,5 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use rln_layouts::{
-    config_seed, main_seed, membership_seed, read_sparse_node, MembershipState, TreeMainLayout,
-    OFFSET_CACHED_NODES, OFFSET_DEPTH, OFFSET_ROOT, OFFSET_TREE_DATA, ROOT_HISTORY_SIZE,
-    TREE_DEPTH,
-};
-use serde::Serialize;
+use rln_layouts::{config_seed, membership_seed, MembershipState};
 use sha2::{Digest, Sha256};
 
 const BN254_R_BE: [u8; 32] = [
@@ -20,7 +15,6 @@ pub fn is_field_element_le(bytes: &[u8; 32]) -> bool {
 
 pub fn check_register(
     config_data: &[u8],
-    next_index: u64,
     id_commitment: &[u8; 32],
     rate_limit: u64,
 ) -> Result<(), String> {
@@ -48,48 +42,46 @@ pub fn check_register(
             "registry_full: {current} of {max} total rate limit is taken, {rate_limit} more does not fit"
         ));
     }
-    if next_index >= 1u64 << TREE_DEPTH {
+    if config_field_u64(config_data, CONFIG_OFFSET_NEXT_INDEX) >= rln_layouts::LEAF_CAPACITY {
         return Err(format!(
-            "tree_full: all {} leaves are taken",
-            1u64 << TREE_DEPTH
+            "tree_full: all {} leaf indices of the registry are assigned",
+            rln_layouts::LEAF_CAPACITY
         ));
     }
     Ok(())
 }
 
-pub struct RlnMerkleProof {
-    pub leaf: [u8; 32],
-    pub root: [u8; 32],
-    pub leaf_index: u64,
-    pub depth: u32,
-    pub path_elements: [[u8; 32]; TREE_DEPTH],
-    pub path_indices: [u8; TREE_DEPTH],
-}
-
 pub struct RlnRegisterPlan {
     pub config_account_id: [u8; 32],
-    pub tree_main_account_id: [u8; 32],
     pub treasury_account_id: [u8; 32],
     pub membership_account_id: [u8; 32],
     pub tree_id: [u8; 32],
-    pub merkle_program_id: [u8; 32],
+    /// The config's `next_index` when it was read: the leaf this registration
+    /// takes if it is the next one included.
     pub next_leaf_index: u64,
     pub price_per_unit: u128,
 }
 
-pub const CONFIG_OFFSET_MERKLE_PROGRAM_ID: usize = 0;
-pub const CONFIG_OFFSET_TREE_ID: usize = 32;
-pub const CONFIG_OFFSET_PRICE_PER_UNIT: usize = 64;
-pub const CONFIG_OFFSET_TREASURY_ACCOUNT_ID: usize = 80;
-pub const CONFIG_OFFSET_TOTAL_REGISTRATIONS: usize = 112;
-pub const CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT: usize = 120;
-pub const CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT: usize = 128;
-pub const CONFIG_OFFSET_ACTIVE_DURATION: usize = 136;
-pub const CONFIG_OFFSET_GRACE_DURATION: usize = 140;
-pub const CONFIG_OFFSET_MIN_RATE_LIMIT: usize = 144;
-pub const CONFIG_OFFSET_MAX_RATE_LIMIT: usize = 152;
+// Byte offsets of `rln_layouts::ConfigState` (rln-layouts 0.2.0, 136 bytes).
+pub const CONFIG_OFFSET_TREE_ID: usize = 0;
+pub const CONFIG_OFFSET_PRICE_PER_UNIT: usize = 32;
+pub const CONFIG_OFFSET_TREASURY_ACCOUNT_ID: usize = 48;
+pub const CONFIG_OFFSET_TOTAL_REGISTRATIONS: usize = 80;
+pub const CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT: usize = 88;
+pub const CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT: usize = 96;
+pub const CONFIG_OFFSET_ACTIVE_DURATION: usize = 104;
+pub const CONFIG_OFFSET_GRACE_DURATION: usize = 108;
+pub const CONFIG_OFFSET_MIN_RATE_LIMIT: usize = 112;
+pub const CONFIG_OFFSET_MAX_RATE_LIMIT: usize = 120;
+pub const CONFIG_OFFSET_NEXT_INDEX: usize = 128;
 
 pub const CONFIG_STATE_SIZE: usize = rln_layouts::state::CONFIG_STATE_SIZE;
+pub const MEMBERSHIP_STATE_SIZE: usize = rln_layouts::state::MEMBERSHIP_STATE_SIZE;
+
+// The offset table is written for a 136-byte ConfigState and `decode_membership`
+// for a 96-byte MembershipState; a layout crate of another size does not build.
+const _: () = assert!(CONFIG_STATE_SIZE == 136);
+const _: () = assert!(MEMBERSHIP_STATE_SIZE == 96);
 
 pub fn config_field_32(config_data: &[u8], offset: usize) -> [u8; 32] {
     config_data[offset..offset + 32]
@@ -121,22 +113,18 @@ pub fn config_field_u128(config_data: &[u8], offset: usize) -> u128 {
     )
 }
 
-pub const MEMBERSHIP_STATE_SIZE: usize = rln_layouts::state::MEMBERSHIP_STATE_SIZE;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RlnError {
-    DataTooShort,
     InvalidConfig,
-    InvalidLeafIndex,
+    InvalidMembership,
     SerializationError,
 }
 
 impl core::fmt::Display for RlnError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
-            RlnError::DataTooShort => "account data too short",
             RlnError::InvalidConfig => "invalid config account data",
-            RlnError::InvalidLeafIndex => "invalid leaf index",
+            RlnError::InvalidMembership => "membership account data is not a MembershipState",
             RlnError::SerializationError => "serialization error",
         };
         write!(f, "{msg}")
@@ -161,115 +149,18 @@ fn serialize_message<T: BorshSerialize>(message: &T) -> Result<Vec<u8>, RlnError
     borsh::to_vec(message).map_err(|_| RlnError::SerializationError)
 }
 
-pub fn tree_depth(data: &[u8]) -> Result<u8, RlnError> {
-    if data.len() < TreeMainLayout::SIZE {
-        return Err(RlnError::DataTooShort);
-    }
-    Ok(TreeMainLayout::parse(data).tree_depth)
-}
-
-pub fn get_valid_roots(data: &[u8]) -> Result<Vec<[u8; 32]>, RlnError> {
-    if data.len() < TreeMainLayout::SIZE {
-        return Err(RlnError::DataTooShort);
-    }
-
-    let header = TreeMainLayout::parse(data);
-
-    let mut roots = Vec::with_capacity(1 + ROOT_HISTORY_SIZE);
-    roots.push(header.current_root);
-
-    let zero = [0u8; 32];
-    for entry in &header.root_history {
-        if *entry != zero {
-            roots.push(*entry);
-        }
-    }
-
-    Ok(roots)
-}
-
-pub fn build_merkle_proof(main_data: &[u8], leaf_index: u64) -> Result<RlnMerkleProof, RlnError> {
-    if main_data.len() < OFFSET_TREE_DATA {
-        return Err(RlnError::DataTooShort);
-    }
-
-    let depth = main_data[OFFSET_DEPTH] as usize;
-    if depth == 0 || depth > TREE_DEPTH {
-        return Err(RlnError::DataTooShort);
-    }
-    if depth != TREE_DEPTH {
-        return Err(RlnError::InvalidConfig);
-    }
-
-    let max_leaves = 1u64 << depth;
-    if leaf_index >= max_leaves {
-        return Err(RlnError::InvalidLeafIndex);
-    }
-
-    let root: [u8; 32] = main_data[OFFSET_ROOT..OFFSET_ROOT + 32]
-        .try_into()
-        .expect("invariant: a 32-byte range converts to [u8; 32]");
-
-    let cached_defaults: Vec<[u8; 32]> = (0..=depth)
-        .map(|level| {
-            let start = OFFSET_CACHED_NODES + level * 32;
-            main_data[start..start + 32]
-                .try_into()
-                .expect("invariant: a 32-byte range converts to [u8; 32]")
-        })
-        .collect();
-    let tree_data = &main_data[OFFSET_TREE_DATA..];
-    let fetch_node = |level: usize, node_index: u64| -> [u8; 32] {
-        read_sparse_node(
-            tree_data,
-            level,
-            node_index as usize,
-            &cached_defaults[level],
-        )
-    };
-
-    let leaf = fetch_node(depth, leaf_index);
-
-    let mut path_elements = [[0u8; 32]; TREE_DEPTH];
-    let mut path_indices = [0u8; TREE_DEPTH];
-    let mut current_index = leaf_index;
-
-    for i in 0..depth {
-        let level = depth - i;
-        path_indices[i] = (current_index % 2) as u8;
-        path_elements[i] = fetch_node(level, current_index ^ 1);
-        current_index /= 2;
-    }
-
-    Ok(RlnMerkleProof {
-        leaf,
-        root,
-        leaf_index,
-        depth: depth as u32,
-        path_elements,
-        path_indices,
-    })
-}
-
-pub fn tree_main_account_id(
+pub(crate) fn config_account_id(
     config_data: &[u8],
     registration_program: &[u8; 32],
-) -> Result<[u8; 32], RlnError> {
+) -> Result<[u8; 32], String> {
     if config_data.len() != CONFIG_STATE_SIZE {
-        return Err(RlnError::InvalidConfig);
+        return Err(format!(
+            "invalid config account data: expected {CONFIG_STATE_SIZE} bytes, got {}",
+            config_data.len()
+        ));
     }
     let tree_id = config_field_32(config_data, CONFIG_OFFSET_TREE_ID);
-    Ok(derive_pda(registration_program, &main_seed(&tree_id)))
-}
-
-#[derive(Serialize)]
-pub(crate) struct ProofJson {
-    pub(crate) leaf: String,
-    pub(crate) root: String,
-    pub(crate) leaf_index: u64,
-    pub(crate) depth: u32,
-    pub(crate) path_elements: Vec<String>,
-    pub(crate) path_indices: Vec<u8>,
+    Ok(derive_pda(registration_program, &config_seed(&tree_id)))
 }
 
 pub(crate) fn bytes_to_hex(data: &[u8]) -> String {
@@ -282,56 +173,26 @@ pub(crate) fn bytes_to_hex(data: &[u8]) -> String {
     out
 }
 
-pub fn merkle_proofs_exec(
-    main_data: &[u8],
-    leaf_indices: &[u64],
-) -> Result<Vec<ProofJson>, RlnError> {
-    let mut proofs = Vec::with_capacity(leaf_indices.len());
-    for &leaf_index in leaf_indices {
-        let proof = build_merkle_proof(main_data, leaf_index)?;
-        let depth = proof.depth as usize;
-        proofs.push(ProofJson {
-            leaf: bytes_to_hex(&proof.leaf),
-            root: bytes_to_hex(&proof.root),
-            leaf_index: proof.leaf_index,
-            depth: proof.depth,
-            path_elements: proof.path_elements[..depth]
-                .iter()
-                .map(|e| bytes_to_hex(e))
-                .collect(),
-            path_indices: proof.path_indices[..depth].to_vec(),
-        });
-    }
-    Ok(proofs)
-}
-
 pub fn register_plan(
     config_data: &[u8],
-    tree_main_data: &[u8],
     registration_program: &[u8; 32],
     id_commitment: &[u8; 32],
 ) -> Result<RlnRegisterPlan, RlnError> {
     if config_data.len() != CONFIG_STATE_SIZE {
         return Err(RlnError::InvalidConfig);
     }
-    if tree_main_data.len() < TreeMainLayout::SIZE {
-        return Err(RlnError::DataTooShort);
-    }
 
-    let tree_main = TreeMainLayout::parse(tree_main_data);
     let tree_id = config_field_32(config_data, CONFIG_OFFSET_TREE_ID);
 
     Ok(RlnRegisterPlan {
         config_account_id: derive_pda(registration_program, &config_seed(&tree_id)),
-        tree_main_account_id: derive_pda(registration_program, &main_seed(&tree_id)),
         treasury_account_id: config_field_32(config_data, CONFIG_OFFSET_TREASURY_ACCOUNT_ID),
         membership_account_id: derive_pda(
             registration_program,
             &membership_seed(&tree_id, id_commitment),
         ),
         tree_id,
-        merkle_program_id: config_field_32(config_data, CONFIG_OFFSET_MERKLE_PROGRAM_ID),
-        next_leaf_index: tree_main.next_index(),
+        next_leaf_index: config_field_u64(config_data, CONFIG_OFFSET_NEXT_INDEX),
         price_per_unit: config_field_u128(config_data, CONFIG_OFFSET_PRICE_PER_UNIT),
     })
 }
@@ -353,38 +214,11 @@ pub fn register_build_message(
     serialize_message(&message)
 }
 
-pub fn registration_leaf(id_commitment: &[u8; 32], rate_limit: u64) -> Option<[u8; 32]> {
-    use rln::prelude::{CanonicalDeserialize, CanonicalSerialize, Fr, Hasher, PoseidonHash};
-    let id = Fr::deserialize_compressed(id_commitment.as_slice()).ok()?;
-    let leaf = Hasher::<PoseidonHash>::hash_pair(id, Fr::from(rate_limit));
-    let mut out = [0u8; 32];
-    leaf.serialize_compressed(out.as_mut_slice()).ok()?;
-    Some(out)
-}
-
-pub fn find_leaf_index(main_data: &[u8], leaf: &[u8; 32]) -> Option<u64> {
-    if main_data.len() < OFFSET_TREE_DATA || main_data[OFFSET_DEPTH] as usize != TREE_DEPTH {
-        return None;
-    }
-    let next = TreeMainLayout::parse(main_data)
-        .next_index()
-        .min(1u64 << TREE_DEPTH);
-    let default: [u8; 32] = main_data
-        [OFFSET_CACHED_NODES + TREE_DEPTH * 32..OFFSET_CACHED_NODES + (TREE_DEPTH + 1) * 32]
-        .try_into()
-        .ok()?;
-    let nodes = &main_data[OFFSET_TREE_DATA..];
-    (0..next)
-        .rev()
-        .find(|&i| read_sparse_node(nodes, TREE_DEPTH, i as usize, &default) == *leaf)
-}
-
 pub fn decode_membership(account_data: &[u8]) -> Result<MembershipState, RlnError> {
-    if account_data.len() < MEMBERSHIP_STATE_SIZE {
-        return Err(RlnError::DataTooShort);
+    if account_data.len() != MEMBERSHIP_STATE_SIZE {
+        return Err(RlnError::InvalidMembership);
     }
-    MembershipState::try_from_slice(&account_data[..MEMBERSHIP_STATE_SIZE])
-        .map_err(|_| RlnError::SerializationError)
+    MembershipState::try_from_slice(account_data).map_err(|_| RlnError::SerializationError)
 }
 
 pub fn membership_status(
@@ -409,7 +243,6 @@ mod tests {
 
     fn make_config_state() -> Vec<u8> {
         let cfg = ConfigState {
-            merkle_program_id: [0x11; 32],
             tree_id: [0x42; 32],
             price_per_unit: 77_000_000_000_000_000_000,
             treasury_account_id: [0x33; 32],
@@ -420,8 +253,21 @@ mod tests {
             grace_period_duration_for_new_memberships_sec: 10,
             min_rate_limit: 100,
             max_rate_limit: 600,
+            next_index: 37,
         };
         borsh::to_vec(&cfg).unwrap()
+    }
+
+    fn make_membership() -> MembershipState {
+        MembershipState {
+            rate_limit: 300,
+            id_commitment: [0x77; 32],
+            grace_period_start_timestamp_ms: 1_700_000_000_000,
+            active_duration_sec: 7_776_000,
+            grace_period_duration_sec: 604_800,
+            leaf_index: 0x0102_0304,
+            holder: [0x88; 32],
+        }
     }
 
     #[test]
@@ -452,43 +298,60 @@ mod tests {
         assert_eq!(config_field_u32(&bytes, CONFIG_OFFSET_GRACE_DURATION), 10);
         assert_eq!(config_field_u64(&bytes, CONFIG_OFFSET_MIN_RATE_LIMIT), 100);
         assert_eq!(config_field_u64(&bytes, CONFIG_OFFSET_MAX_RATE_LIMIT), 600);
+        assert_eq!(config_field_u64(&bytes, CONFIG_OFFSET_NEXT_INDEX), 37);
         assert_eq!(
-            CONFIG_OFFSET_MAX_RATE_LIMIT + 8,
+            CONFIG_OFFSET_NEXT_INDEX + 8,
             CONFIG_STATE_SIZE,
             "the offset table must span the whole config, with nothing after it"
         );
+        assert_eq!(bytes.len(), 136);
         assert_eq!(bytes.len(), CONFIG_STATE_SIZE);
     }
 
     #[test]
     fn a_config_of_another_generation_is_refused() {
-        let owner = [0x55; 32];
+        let program = [0x55; 32];
         let good = make_config_state();
         assert_eq!(good.len(), CONFIG_STATE_SIZE);
 
-        for stale_len in [240usize, 296] {
+        for stale_len in [135usize, 137, 160, 240, 296] {
             let mut stale = good.clone();
             stale.resize(stale_len, 0);
             assert!(
                 matches!(
-                    tree_main_account_id(&stale, &owner),
-                    Err(RlnError::InvalidConfig)
-                ),
-                "a {stale_len}-byte config must be refused, not decoded"
-            );
-            assert!(
-                matches!(
-                    register_plan(&stale, &[0u8; 512], &owner, &[0x77; 32]),
+                    register_plan(&stale, &program, &[0x77; 32]),
                     Err(RlnError::InvalidConfig)
                 ),
                 "a {stale_len}-byte config must be refused before registering"
             );
         }
 
-        assert!(!matches!(
-            tree_main_account_id(&good, &owner),
-            Err(RlnError::InvalidConfig)
-        ));
+        assert!(register_plan(&good, &program, &[0x77; 32]).is_ok());
+    }
+
+    #[test]
+    fn a_membership_decodes_with_its_leaf_index() {
+        let bytes = borsh::to_vec(&make_membership()).unwrap();
+        assert_eq!(bytes.len(), 96);
+        assert_eq!(bytes.len(), MEMBERSHIP_STATE_SIZE);
+        let m = decode_membership(&bytes).unwrap();
+        assert_eq!(m, make_membership());
+        assert_eq!(m.leaf_index, 0x0102_0304);
+        assert_eq!(m.holder, [0x88; 32]);
+    }
+
+    #[test]
+    fn a_membership_of_another_size_is_refused() {
+        let good = borsh::to_vec(&make_membership()).unwrap();
+        for len in [0usize, 56, 64, 95, 97] {
+            let mut other = good.clone();
+            other.resize(len, 0);
+            assert_eq!(
+                decode_membership(&other).err(),
+                Some(RlnError::InvalidMembership),
+                "a {len}-byte membership must be refused, not decoded"
+            );
+        }
     }
 
     #[test]
@@ -520,72 +383,6 @@ mod tests {
         );
     }
 
-    fn make_tree_shard(next_index: u64) -> Vec<u8> {
-        let mut shard = vec![0u8; OFFSET_TREE_DATA + 2];
-        shard[OFFSET_DEPTH] = TREE_DEPTH as u8;
-        shard[1..9].copy_from_slice(&next_index.to_le_bytes());
-        for level in 0..=TREE_DEPTH {
-            let at = OFFSET_CACHED_NODES + level * 32;
-            shard[at..at + 32].copy_from_slice(&[level as u8 + 1; 32]);
-        }
-        shard
-    }
-
-    fn set_node(shard: &mut Vec<u8>, level: usize, index: usize, hash: [u8; 32]) {
-        let mut entries: Vec<(u16, [u8; 32])> = Vec::new();
-        let map = &shard[OFFSET_TREE_DATA..];
-        let count = u16::from_le_bytes([map[0], map[1]]) as usize;
-        for i in 0..count {
-            let at = 2 + i * 34;
-            let off = u16::from_le_bytes([map[at], map[at + 1]]);
-            entries.push((off, map[at + 2..at + 34].try_into().unwrap()));
-        }
-        entries.push((rln_layouts::node_offset(level, index) as u16, hash));
-        entries.sort_by_key(|e| e.0);
-        shard.truncate(OFFSET_TREE_DATA);
-        shard.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (off, h) in entries {
-            shard.extend_from_slice(&off.to_le_bytes());
-            shard.extend_from_slice(&h);
-        }
-    }
-
-    #[test]
-    fn a_proof_takes_each_sibling_from_its_own_level() {
-        let mut shard = make_tree_shard(2);
-        set_node(&mut shard, TREE_DEPTH, 0, [0xA0; 32]);
-        set_node(&mut shard, TREE_DEPTH, 1, [0xA1; 32]);
-        set_node(&mut shard, TREE_DEPTH - 1, 1, [0xB1; 32]);
-
-        let p = build_merkle_proof(&shard, 1).unwrap();
-        assert_eq!(p.leaf, [0xA1; 32]);
-        assert_eq!(p.depth as usize, TREE_DEPTH);
-        assert_eq!(p.path_indices[0], 1, "leaf 1 is a right child");
-        assert_eq!(p.path_elements[0], [0xA0; 32], "its sibling is leaf 0");
-        assert_eq!(p.path_elements[1], [0xB1; 32], "level depth-1, index 1");
-        let level = TREE_DEPTH - 2;
-        assert_eq!(p.path_elements[2], [level as u8 + 1; 32]);
-    }
-
-    #[test]
-    fn a_proof_refuses_an_uninitialized_or_foreign_depth_shard() {
-        assert_eq!(
-            build_merkle_proof(&vec![0u8; OFFSET_TREE_DATA - 1], 0).err(),
-            Some(RlnError::DataTooShort)
-        );
-        let mut shard = make_tree_shard(0);
-        shard[OFFSET_DEPTH] = (TREE_DEPTH - 1) as u8;
-        assert_eq!(
-            build_merkle_proof(&shard, 0).err(),
-            Some(RlnError::InvalidConfig)
-        );
-        let shard = make_tree_shard(0);
-        assert_eq!(
-            build_merkle_proof(&shard, 1u64 << TREE_DEPTH).err(),
-            Some(RlnError::InvalidLeafIndex)
-        );
-    }
-
     #[test]
     fn field_elements_are_read_little_endian() {
         let mut ok = [0xffu8; 32];
@@ -614,33 +411,39 @@ mod tests {
             config_field_u64(&config, CONFIG_OFFSET_MAX_RATE_LIMIT),
         );
         let good = [0x01u8; 32];
-        assert!(check_register(&config, 0, &good, min_rate).is_ok());
-        assert!(check_register(&config, 0, &good, max_rate).is_ok());
+        assert!(check_register(&config, &good, min_rate).is_ok());
+        assert!(check_register(&config, &good, max_rate).is_ok());
         let mut bad = [0x01u8; 32];
         bad[31] = 0xff;
-        assert!(check_register(&config, 0, &bad, min_rate)
+        assert!(check_register(&config, &bad, min_rate)
             .unwrap_err()
             .starts_with("invalid_commitment"));
-        assert!(check_register(&config, 0, &[0u8; 32], min_rate)
+        assert!(check_register(&config, &[0u8; 32], min_rate)
             .unwrap_err()
             .starts_with("invalid_commitment"));
         assert_eq!(
-            check_register(&config, 0, &good, min_rate - 1).unwrap_err(),
+            check_register(&config, &good, min_rate - 1).unwrap_err(),
             "invalid_rate_limit: 99 is outside the registry's 100..=600"
         );
-        assert!(check_register(&config, 0, &good, max_rate + 1)
+        assert!(check_register(&config, &good, max_rate + 1)
             .unwrap_err()
             .starts_with("invalid_rate_limit"));
-        assert!(check_register(&config, 1u64 << TREE_DEPTH, &good, min_rate)
-            .unwrap_err()
-            .starts_with("tree_full"));
         let mut full = config;
         let max = config_field_u64(&full, CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT);
         full[CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT..CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT + 8]
             .copy_from_slice(&max.to_le_bytes());
-        assert!(check_register(&full, 0, &good, min_rate)
+        assert!(check_register(&full, &good, min_rate)
             .unwrap_err()
             .starts_with("registry_full"));
+        let mut no_leaf = make_config_state();
+        no_leaf[CONFIG_OFFSET_NEXT_INDEX..CONFIG_OFFSET_NEXT_INDEX + 8]
+            .copy_from_slice(&rln_layouts::LEAF_CAPACITY.to_le_bytes());
+        assert!(check_register(&no_leaf, &good, min_rate)
+            .unwrap_err()
+            .starts_with("tree_full"));
+        no_leaf[CONFIG_OFFSET_NEXT_INDEX..CONFIG_OFFSET_NEXT_INDEX + 8]
+            .copy_from_slice(&(rln_layouts::LEAF_CAPACITY - 1).to_le_bytes());
+        assert!(check_register(&no_leaf, &good, min_rate).is_ok());
     }
 
     #[test]
@@ -651,26 +454,25 @@ mod tests {
         config[CONFIG_OFFSET_MAX_RATE_LIMIT..CONFIG_OFFSET_MAX_RATE_LIMIT + 8]
             .copy_from_slice(&100u64.to_le_bytes());
         let good = [0x01u8; 32];
-        assert!(check_register(&config, 0, &good, 20).is_ok());
-        assert!(check_register(&config, 0, &good, 100).is_ok());
-        assert!(check_register(&config, 0, &good, 19)
+        assert!(check_register(&config, &good, 20).is_ok());
+        assert!(check_register(&config, &good, 100).is_ok());
+        assert!(check_register(&config, &good, 19)
             .unwrap_err()
             .starts_with("invalid_rate_limit"));
         assert_eq!(
-            check_register(&config, 0, &good, 101).unwrap_err(),
+            check_register(&config, &good, 101).unwrap_err(),
             "invalid_rate_limit: 101 is outside the registry's 20..=100"
         );
     }
 
     #[test]
-    fn register_plan_derives_the_accounts_and_reads_the_tree() {
+    fn register_plan_derives_the_accounts_and_reads_the_config() {
         let config = make_config_state();
         let program = [0xAA; 32];
-        let plan = register_plan(&config, &make_tree_shard(37), &program, &[0x77; 32]).unwrap();
-        assert_eq!(plan.merkle_program_id, [0x11; 32]);
+        let plan = register_plan(&config, &program, &[0x77; 32]).unwrap();
         assert_eq!(plan.tree_id, [0x42; 32]);
         assert_eq!(plan.treasury_account_id, [0x33; 32]);
-        assert_eq!(plan.next_leaf_index, 37);
+        assert_eq!(plan.next_leaf_index, 37, "the config's next_index");
         assert_eq!(plan.price_per_unit, 77_000_000_000_000_000_000);
         let tree_id = [0x42; 32];
         assert_eq!(
@@ -678,36 +480,31 @@ mod tests {
             derive_pda(&program, &combine_seeds(&[&label_seed("config"), &tree_id]))
         );
         assert_eq!(
+            plan.config_account_id,
+            config_account_id(&config, &program).unwrap()
+        );
+        assert!(config_account_id(&config[..CONFIG_STATE_SIZE - 1], &program).is_err());
+        assert_eq!(
             plan.membership_account_id,
             derive_pda(
                 &program,
                 &combine_seeds(&[&label_seed("membership"), &tree_id, &[0x77; 32]])
             )
         );
-        assert_eq!(
-            plan.tree_main_account_id,
-            tree_main_account_id(&config, &program).unwrap()
-        );
-        assert_eq!(
-            plan.tree_main_account_id,
-            derive_pda(&program, &combine_seeds(&[&label_seed("main"), &tree_id]))
-        );
     }
 
     #[test]
     fn register_message_bytes_pin() {
-        let mut plan = register_plan(
-            &make_config_state(),
-            &make_tree_shard(0x0102),
-            &[0xAA; 32],
-            &[0xCD; 32],
-        )
-        .unwrap();
+        let mut plan = register_plan(&make_config_state(), &[0xAA; 32], &[0xCD; 32]).unwrap();
         plan.tree_id = [0xAB; 32];
         let bytes =
             register_build_message(&plan, &[0xCD; 32], 0x1_0000_0002, &[0xEE; 32], 0x0A0B).unwrap();
         assert_eq!(bytes.len(), 1 + 32 + 32 + 8 + 32 + 8);
-        assert_eq!(bytes[0], 2, "Register variant discriminant");
+        assert_eq!(
+            bytes[0], 1,
+            "Register is variant 1: Initialize, Register, Slash, Extend, Erase, InitMembership, \
+             Release, ChargeRenewal"
+        );
         assert_eq!(&bytes[1..33], &[0xABu8; 32], "tree_id");
         assert_eq!(&bytes[33..65], &[0xCDu8; 32], "id_commitment");
         assert_eq!(
@@ -725,13 +522,7 @@ mod tests {
 
     #[test]
     fn register_message_round_trips_through_borsh() {
-        let plan = register_plan(
-            &make_config_state(),
-            &make_tree_shard(5),
-            &[0xAA; 32],
-            &[0xCD; 32],
-        )
-        .unwrap();
+        let plan = register_plan(&make_config_state(), &[0xAA; 32], &[0xCD; 32]).unwrap();
         let bytes = register_build_message(&plan, &[0xCD; 32], 200, &[0xEE; 32], 9_999).unwrap();
         let rln_layouts::Message::Register {
             tree_id,
@@ -748,38 +539,5 @@ mod tests {
         assert_eq!(rate_limit, 200);
         assert_eq!(payer, [0xEE; 32]);
         assert_eq!(now_ms, 9_999);
-    }
-
-    #[test]
-    fn a_leaf_is_found_by_value_below_next_index() {
-        let mut shard = make_tree_shard(3);
-        set_node(&mut shard, TREE_DEPTH, 0, [0x11; 32]);
-        set_node(&mut shard, TREE_DEPTH, 1, [0x22; 32]);
-        set_node(&mut shard, TREE_DEPTH, 2, [0x11; 32]);
-        set_node(&mut shard, TREE_DEPTH, 3, [0x33; 32]);
-        assert_eq!(
-            find_leaf_index(&shard, &[0x11; 32]),
-            Some(2),
-            "newest first"
-        );
-        assert_eq!(find_leaf_index(&shard, &[0x22; 32]), Some(1));
-        assert_eq!(
-            find_leaf_index(&shard, &[0x33; 32]),
-            None,
-            "at next_index, not below it"
-        );
-        assert_eq!(find_leaf_index(&shard, &[0x44; 32]), None);
-    }
-
-    #[test]
-    fn the_leaf_binds_the_rate_limit() {
-        let id = [7u8; 32];
-        let a = registration_leaf(&id, 100).expect("canonical commitment");
-        assert_ne!(a, registration_leaf(&id, 200).unwrap());
-        assert_eq!(a, registration_leaf(&id, 100).unwrap());
-        assert!(
-            registration_leaf(&[0xFF; 32], 100).is_none(),
-            "non-canonical field element"
-        );
     }
 }

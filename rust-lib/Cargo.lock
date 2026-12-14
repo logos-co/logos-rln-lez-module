@@ -337,26 +337,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bytemuck"
-version = "1.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6aedf8ae72766347502cf3cb4f41cf5e9cc37d28bee90f1fdaaae15f9cf9424"
-dependencies = [
- "bytemuck_derive",
-]
-
-[[package]]
-name = "bytemuck_derive"
-version = "1.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f65693059b6b9c588b9f62fed1cedbf0a8b805631457ea162d68f0de186f3de5"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.118",
-]
-
-[[package]]
 name = "byteorder"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1314,18 +1294,17 @@ dependencies = [
 
 [[package]]
 name = "rln-layouts"
-version = "0.1.0"
-source = "git+https://github.com/logos-co/logos-lez-rln.git?rev=fa879cf34935c7e2bd2bfcb5e93122519f692d5f#fa879cf34935c7e2bd2bfcb5e93122519f692d5f"
+version = "0.2.0"
+source = "git+https://github.com/logos-co/logos-lez-rln?rev=195def0d4ef8d11a0cf68ea85b64f3e0a0ab3d4d#195def0d4ef8d11a0cf68ea85b64f3e0a0ab3d4d"
 dependencies = [
  "borsh",
- "bytemuck",
  "serde",
  "sha2",
 ]
 
 [[package]]
 name = "rln_lez_module"
-version = "6.3.0"
+version = "7.0.0"
 dependencies = [
  "base64",
  "borsh",

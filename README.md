@@ -1,9 +1,12 @@
 # logos-rln-lez-module — the RLN registry provider (Rust)
 
 `rln_lez_module`, built on logos-rust-sdk / logos-module-builder. It
-serves the membership stack's chain access: registry reads (roots, merkle
-proofs, membership PDA + lifecycle state, registry bounds), the Register tx,
-and the faucet funding flow (`claim_tokens`/`get_token_balance`). Its two
+serves the membership stack's chain access: registry reads (membership PDA +
+lifecycle state + leaf index, registry bounds), the Register tx, and the
+native balance a registration is paid from. Since 7.0.0 it talks to the RLN
+0.5 registration program, which keeps no Merkle tree: the program emits
+events and the RLN zone builds the tree, so roots and proofs come from the
+zone, not from this module. Its two
 consumers are the membership module's registry provider and the membership
 UI's funding flow; identity/credential generation lives in the membership
 module, so this module never handles secrets. The chain logic lives in-crate
@@ -13,7 +16,7 @@ module, so this module never handles secrets. The chain logic lives in-crate
 
 - `metadata.json` — module manifest: `codegen.rust` drives logos-module-builder
   (lidl scaffold + Qt cdylib glue). No module dependencies since 3.0.0.
-- `rust-lib/rln_lez_module.lidl` — the module contract (9 methods,
+- `rust-lib/rln_lez_module.lidl` — the module contract (8 methods,
   no events).
 - `rust-lib/src/wallet.rs` — the wallet this module owns (LEZ `core_ffi`):
   bring-up, the home it adopts or provisions (and for which network), account
@@ -29,8 +32,9 @@ module, so this module never handles secrets. The chain logic lives in-crate
   `getTransaction` and the head block's timestamp (chain time, since 6.0.0),
   over ureq + rustls against the sequencer the wallet's config names.
 - `rust-lib/src/lib.rs` — the provider implementation (the handlers).
-- `rust-lib/src/rln_core.rs` — the RLN core (tree/proof/register/funding logic),
-  depending only on the shared `rln-layouts` crate.
+- `rust-lib/src/rln_core.rs` — the RLN core (config offsets, PDA derivation,
+  the Register message, membership decoding), depending only on the shared
+  `rln-layouts` crate.
 - `rust-lib/generated/provider_gen.rs` — gitignored scaffold the nix build
   regenerates in-derivation; `nix run .#generate` materialises it for local
   `cargo check`/tests (see "Staged sources").
@@ -87,9 +91,12 @@ nix run .#generate
 
 Re-run it after any flake.lock or `.lidl` change.
 
-`rln-layouts` (the shared borsh wire crate) is a normal cargo git dependency
-on logos-co/logos-lez-rln, pinned by rev in `rust-lib/Cargo.toml`; bump the
-rev together with any layout change (generally alongside a redeploy).
+`rln-layouts` (the shared borsh wire crate) is a cargo git dependency on
+logos-co/logos-lez-rln, pinned by rev in `rust-lib/Cargo.toml`; bump the rev
+together with any layout change (generally alongside a redeploy). While the
+0.5 layouts are unpublished it is a path dependency on the sibling checkout
+(`../../logos-lez-rln/lez-rln/rln-layouts`), which `cargo` builds and
+`nix build` cannot stage.
 
 ## Build
 
@@ -102,9 +109,9 @@ nix build .#lgx  # .lgx bundle for LEZ_RLN_LGX
 ## Live-registry tests (testnet)
 
 `src/testnet_tests.rs` validates rln_core's chain-facing logic — ConfigState
-offsets, PDA derivation, valid roots, merkle-proof construction (recomputed
-via poseidon), chain time, membership reads — against a DEPLOYED
-registration program. Read-only, off by default (each test skips unless
+offsets, PDA derivation, chain time, membership reads, the fee quote —
+against a DEPLOYED registration program of the 0.5 layout (a 0.4 registry's
+160-byte config fails the size check). Read-only, off by default (each test skips unless
 gated), no new crate deps (`curl` subprocess speaks the sequencer's
 JSON-RPC `getAccount` — the same read the wallet serves this module at
 runtime):
@@ -118,7 +125,7 @@ The registry comes from a logos-lez-rln checkout's
 `deployments/<name>/deployment.json` (`LEZ_RLN_CHECKOUT`, default
 `../logos-lez-rln` beside this repo). These catch what unit pins can't:
 layout drift against the pinned guest image, PDA-derivation divergence,
-tree-encoding drift, chain-time unit changes. The default deployment is
+chain-time unit changes. The default deployment is
 `testnet-faucet-260908`; name another with `LEZ_RLN_TESTNET_DEPLOYMENT` when
 the chain differs.
 
@@ -134,9 +141,11 @@ the chain differs.
   since 3.0.0. It links LEZ's `core_ffi` library rather than calling the
   `lez_core` module, because a host has exactly one `lez_core` wallet handle,
   `open`/`create_new` both refuse while one is open, there is no close, and
-  nothing reads back the gas limit a wallet was opened with. A registration
-  needs ~9.1M cycles, so it needs a wallet opened with a gas limit near the
-  10,000,000 cap, which this one is (`GAS_LIMIT`). The crate keeps
+  nothing reads back the gas limit a wallet was opened with. This wallet's
+  gas limit (`GAS_LIMIT`, 2,000,000) is the budget a send is simulated within
+  and the most it may declare; a send declares its measured cycles plus the
+  wallet's 25% margin (on the 0.5 guest: Register 38,731 cycles, Slash
+  641,956). The pre-send balance check reserves the whole budget. The crate keeps
   `#![deny(unsafe_code)]`: the Rust crate, never the C ABI. Its copy of
   `core_ffi.h`'s structs and enums is hand-written, and the same layout
   numbers are checked in two places that must change together:

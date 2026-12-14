@@ -29,7 +29,12 @@ const PAYER_FILE: &str = "payer.json";
 
 const READY_WAIT: Duration = Duration::from_secs(30);
 
-pub(crate) const GAS_LIMIT: u64 = 10_000_000;
+/// The wallet's `gas_limit` (wallet_config.json): the budget a public send is
+/// simulated within and the most it may declare. A send declares the cycles it
+/// measures plus the wallet's margin (25%), at most this. The pre-send balance
+/// check reserves this whole budget. It must stay above the heaviest call with
+/// margin: on the 0.5 guest, Slash measures 641,956 cycles (802,445 declared).
+pub(crate) const GAS_LIMIT: u64 = 2_000_000;
 
 #[allow(unsafe_code, reason = "core_ffi C-ABI declarations")]
 mod ffi {
@@ -492,6 +497,15 @@ pub(crate) enum Binding {
     Recorded { network: String, source: Source },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HomeBinding {
+    Unresolved,
+    Awaiting,
+    Failed,
+    Operator,
+    Recorded { network: String, source: Source },
+}
+
 pub(crate) struct EnvView {
     pub(crate) sequencer: String,
     pub(crate) network: String,
@@ -644,9 +658,92 @@ fn perform(action: Action) {
     }
 }
 
+fn normalize_sequencer_url(url: &str) -> &str {
+    url.trim().trim_end_matches('/')
+}
+
+fn update_config_sequencer(raw: &str, sequencer: &str) -> Result<String, String> {
+    let mut doc: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("not valid JSON: {e}"))?;
+    let Some(obj) = doc.as_object_mut() else {
+        return Err("expected a JSON object".to_owned());
+    };
+    let seq = serde_json::Value::String(sequencer.to_owned());
+    obj.insert("sequencer_addr".to_owned(), seq.clone());
+    match obj.get_mut("sequencer").and_then(|v| v.as_object_mut()) {
+        Some(inner) => {
+            inner.insert("sequencer_addr".to_owned(), seq.clone());
+        }
+        None => {
+            obj.insert(
+                "sequencer".to_owned(),
+                serde_json::json!({ "sequencer_addr": sequencer }),
+            );
+        }
+    }
+    match obj
+        .get_mut("sequencers")
+        .and_then(|v| v.as_array_mut())
+        .and_then(|arr| arr.first_mut())
+        .and_then(|first| first.as_object_mut())
+    {
+        Some(first) => {
+            first.insert("sequencer_addr".to_owned(), seq);
+        }
+        None => {
+            obj.insert(
+                "sequencers".to_owned(),
+                serde_json::json!([{ "sequencer_addr": sequencer }]),
+            );
+        }
+    }
+    Ok(doc.to_string())
+}
+
+fn reconcile_table_sequencer(home: &Path, binding: &Binding) -> Result<(), String> {
+    let Binding::Recorded {
+        network,
+        source: Source::Table,
+    } = binding
+    else {
+        return Ok(());
+    };
+    let Some(entry) = networks::network(network) else {
+        return Err(format!(
+            "wallet home {} is bound to table network '{network}', which is no longer in the \
+             network table ({})",
+            home.display(),
+            unknown_network(network, &networks::known_references()),
+        ));
+    };
+    let config_path = home.join(CONFIG_FILE);
+    let raw = std::fs::read_to_string(&config_path)
+        .map_err(|e| format!("read {}: {e}", config_path.display()))?;
+    let saved = sequencer_of_config(&raw);
+    if saved.as_deref().map(normalize_sequencer_url)
+        == Some(normalize_sequencer_url(&entry.sequencer))
+    {
+        return Ok(());
+    }
+    let updated = update_config_sequencer(&raw, &entry.sequencer)
+        .map_err(|e| format!("update {} for table network '{network}': {e}", config_path.display()))?;
+    write_atomic(&config_path, &updated)?;
+    eprintln!(
+        "lez-rln wallet: updated {} sequencer for table network '{network}' from {} to {}",
+        home.display(),
+        saved.as_deref().unwrap_or("<missing>"),
+        entry.sequencer,
+    );
+    Ok(())
+}
+
 fn apply_plan(sel: &mut Selector, home: PathBuf, plan: Plan) -> Action {
     match plan {
         Plan::Adopt(binding) => {
+            if let Err(e) = reconcile_table_sequencer(&home, &binding) {
+                sel.selection = Selection::Failed(e.clone());
+                return Action::Fail(e);
+            }
             log_binding("adopting", &home, &binding);
             sel.selection = Selection::Bound {
                 home: home.clone(),
@@ -871,6 +968,25 @@ pub(crate) fn bound_network() -> Option<String> {
             ..
         } => Some(network.clone()),
         _ => None,
+    }
+}
+
+pub(crate) fn home_binding() -> HomeBinding {
+    match &lock(&SELECTION).selection {
+        Selection::Unresolved => HomeBinding::Unresolved,
+        Selection::Awaiting(_) => HomeBinding::Awaiting,
+        Selection::Failed(_) => HomeBinding::Failed,
+        Selection::Bound {
+            binding: Binding::Operator,
+            ..
+        } => HomeBinding::Operator,
+        Selection::Bound {
+            binding: Binding::Recorded { network, source },
+            ..
+        } => HomeBinding::Recorded {
+            network: network.clone(),
+            source: *source,
+        },
     }
 }
 
@@ -2259,5 +2375,198 @@ mod tests {
     fn a_malformed_payer_is_refused_before_any_call() {
         let out = send_generic_public_transaction(&[signer([0xAB; 32])], 0, &[1, 2, 3], "not-hex");
         assert_eq!(out, None);
+    }
+
+    #[test]
+    fn table_home_updates_stale_sequencer_and_preserves_storage_and_extra_fields() {
+        let home = temp_home("table-stale-seq");
+        let stale_url = "http://209.38.241.182:3240/";
+        let expected = networks::network("testnet").unwrap().sequencer.clone();
+        assert_ne!(
+            normalize_sequencer_url(stale_url),
+            normalize_sequencer_url(&expected)
+        );
+        let initial = serde_json::json!({
+            "sequencer": { "sequencer_addr": stale_url, "extra_nested": true },
+            "sequencer_addr": stale_url,
+            "sequencers": [{ "sequencer_addr": stale_url }],
+            "custom_keep": 42,
+        })
+        .to_string();
+        std::fs::write(home.join(CONFIG_FILE), &initial).unwrap();
+        std::fs::write(
+            home.join(NETWORK_FILE),
+            r#"{"network":"testnet","source":"table"}"#,
+        )
+        .unwrap();
+        std::fs::write(home.join("storage.json"), "wallet-keys-sentinel").unwrap();
+
+        let mut sel = selector(Selection::Unresolved);
+        let plan = plan_home(&home, env("", ""));
+        assert_eq!(
+            apply_plan(&mut sel, home.clone(), plan),
+            Action::Start(home.clone())
+        );
+
+        let updated_raw = std::fs::read_to_string(home.join(CONFIG_FILE)).unwrap();
+        let updated: serde_json::Value = serde_json::from_str(&updated_raw).unwrap();
+        assert_eq!(updated["sequencer_addr"], expected);
+        assert_eq!(updated["sequencer"]["sequencer_addr"], expected);
+        assert_eq!(updated["sequencer"]["extra_nested"], true);
+        assert_eq!(updated["sequencers"][0]["sequencer_addr"], expected);
+        assert_eq!(updated["custom_keep"], 42);
+        assert_eq!(sequencer_of_config(&updated_raw), Some(expected));
+        assert_eq!(
+            std::fs::read_to_string(home.join("storage.json")).unwrap(),
+            "wallet-keys-sentinel",
+            "wallet keys/storage must never be touched"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn table_home_with_matching_sequencer_is_left_byte_identical() {
+        let home = temp_home("table-same-seq");
+        let expected = networks::network("testnet").unwrap().sequencer.clone();
+        let without_slash = expected.trim_end_matches('/');
+        let staged = format!(r#"{{"sequencer_addr":"{without_slash}","kept":1}}"#);
+        std::fs::write(home.join(CONFIG_FILE), &staged).unwrap();
+        std::fs::write(
+            home.join(NETWORK_FILE),
+            r#"{"network":"testnet","source":"table"}"#,
+        )
+        .unwrap();
+
+        let mut sel = selector(Selection::Unresolved);
+        let plan = plan_home(&home, env("", ""));
+        assert_eq!(
+            apply_plan(&mut sel, home.clone(), plan),
+            Action::Start(home.clone())
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(CONFIG_FILE)).unwrap(),
+            staged
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn table_home_adopted_via_use_network_reconciles_stale_sequencer() {
+        let home = temp_home("table-use-network-stale");
+        let stale_url = "http://209.38.241.182:3240/";
+        let expected = networks::network("testnet").unwrap().sequencer.clone();
+        std::fs::write(home.join(CONFIG_FILE), wallet_config_json(stale_url)).unwrap();
+        std::fs::write(
+            home.join(NETWORK_FILE),
+            r#"{"network":"testnet","source":"table"}"#,
+        )
+        .unwrap();
+
+        let mut sel = selector(Selection::Awaiting(home.clone()));
+        let (reply, action) = select_network(&mut sel, "testnet");
+        assert!(reply.accepted, "{reply:?}");
+        assert_eq!(reply.source, "table");
+        assert_eq!(action, Action::Start(home.clone()));
+        let updated_raw = std::fs::read_to_string(home.join(CONFIG_FILE)).unwrap();
+        assert_eq!(sequencer_of_config(&updated_raw), Some(expected));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn env_and_operator_homes_never_overwrite_custom_sequencer() {
+        // 1. source: "env" home labelled with a table network name keeps its custom sequencer.
+        let env_home = temp_home("env-custom-seq");
+        let custom = wallet_config_json("http://custom-seq:3040/");
+        std::fs::write(env_home.join(CONFIG_FILE), &custom).unwrap();
+        std::fs::write(
+            env_home.join(NETWORK_FILE),
+            r#"{"network":"testnet","source":"env"}"#,
+        )
+        .unwrap();
+        let mut sel = selector(Selection::Unresolved);
+        let plan = plan_home(&env_home, env("", ""));
+        assert_eq!(
+            apply_plan(&mut sel, env_home.clone(), plan),
+            Action::Start(env_home.clone())
+        );
+        assert_eq!(
+            std::fs::read_to_string(env_home.join(CONFIG_FILE)).unwrap(),
+            custom
+        );
+        let _ = std::fs::remove_dir_all(&env_home);
+
+        // 2. Operator home (no network.json) keeps its custom sequencer.
+        let op_home = temp_home("op-custom-seq");
+        let op_cfg = r#"{"sequencer_addr":"http://operator-seq:3040/","custom":true}"#;
+        std::fs::write(op_home.join(CONFIG_FILE), op_cfg).unwrap();
+        let mut sel = selector(Selection::Unresolved);
+        let plan = plan_home(&op_home, env("", ""));
+        assert_eq!(
+            apply_plan(&mut sel, op_home.clone(), plan),
+            Action::Start(op_home.clone())
+        );
+        assert_eq!(
+            std::fs::read_to_string(op_home.join(CONFIG_FILE)).unwrap(),
+            op_cfg
+        );
+        let _ = std::fs::remove_dir_all(&op_home);
+    }
+
+    #[test]
+    fn table_home_with_unknown_network_or_corrupt_config_fails_fast() {
+        // 1. Retired/unknown table network fails fast instead of retrying forever.
+        let retired = temp_home("table-retired-net");
+        std::fs::write(
+            retired.join(CONFIG_FILE),
+            wallet_config_json("http://old-retired:3040/"),
+        )
+        .unwrap();
+        std::fs::write(
+            retired.join(NETWORK_FILE),
+            r#"{"network":"retired-net","source":"table"}"#,
+        )
+        .unwrap();
+        let mut sel = selector(Selection::Unresolved);
+        let plan = plan_home(&retired, env("", ""));
+        let Action::Fail(reason) = apply_plan(&mut sel, retired.clone(), plan) else {
+            panic!("retired table network must fail fast");
+        };
+        assert!(reason.contains("retired-net"), "{reason}");
+        assert!(matches!(sel.selection, Selection::Failed(_)));
+        let (reply, _) = select_network(&mut sel, "retired-net");
+        assert!(!reply.accepted && !reply.retry);
+        let _ = std::fs::remove_dir_all(&retired);
+
+        // 2. Corrupt (non-JSON) wallet_config.json on a table home fails fast.
+        let corrupt = temp_home("table-corrupt-cfg");
+        std::fs::write(corrupt.join(CONFIG_FILE), "not json").unwrap();
+        std::fs::write(
+            corrupt.join(NETWORK_FILE),
+            r#"{"network":"testnet","source":"table"}"#,
+        )
+        .unwrap();
+        let mut sel = selector(Selection::Unresolved);
+        let plan = plan_home(&corrupt, env("", ""));
+        let Action::Fail(reason) = apply_plan(&mut sel, corrupt.clone(), plan) else {
+            panic!("corrupt config must fail fast");
+        };
+        assert!(reason.contains("not valid JSON"), "{reason}");
+        let _ = std::fs::remove_dir_all(&corrupt);
+
+        // 3. Non-object JSON wallet_config.json on a table home fails fast.
+        let non_obj = temp_home("table-non-object-cfg");
+        std::fs::write(non_obj.join(CONFIG_FILE), "[]").unwrap();
+        std::fs::write(
+            non_obj.join(NETWORK_FILE),
+            r#"{"network":"testnet","source":"table"}"#,
+        )
+        .unwrap();
+        let mut sel = selector(Selection::Unresolved);
+        let plan = plan_home(&non_obj, env("", ""));
+        let Action::Fail(reason) = apply_plan(&mut sel, non_obj.clone(), plan) else {
+            panic!("non-object config must fail fast");
+        };
+        assert!(reason.contains("expected a JSON object"), "{reason}");
+        let _ = std::fs::remove_dir_all(&non_obj);
     }
 }

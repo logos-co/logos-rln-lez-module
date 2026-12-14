@@ -3,11 +3,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand_chacha::ChaCha20Rng;
-use rln::prelude::{
-    CanonicalDeserialize, CanonicalSerialize, Fr, Hasher, IdentityKeys, PoseidonHash,
-};
+use rln::prelude::{CanonicalSerialize, Fr, IdentityKeys, PoseidonHash};
 
-use crate::hex::hex_to_bytes32;
 use crate::rln_core as native;
 use native::bytes_to_hex;
 
@@ -18,16 +15,11 @@ fn fr_to_bytes_le(fr: &Fr) -> [u8; 32] {
     bytes
 }
 
-fn bytes_le_to_fr(bytes: &[u8; 32]) -> Option<Fr> {
-    Fr::deserialize_compressed(bytes.as_slice()).ok()
-}
-
 struct Deployment {
     sequencer: String,
     config_account: [u8; 32],
     tree_id_hex: String,
     registration_program_id_hex: String,
-    merkle_program_id_hex: String,
 }
 
 const DEFAULT_DEPLOYMENT: &str = "testnet-faucet-260908";
@@ -64,7 +56,6 @@ fn testnet() -> Option<Deployment> {
         config_account: crate::base58::decode32(&field("config_account")).expect("base58"),
         tree_id_hex: field("tree_id"),
         registration_program_id_hex: field("registration_program_id"),
-        merkle_program_id_hex: field("merkle_program_id"),
     })
 }
 
@@ -150,21 +141,6 @@ fn fetch_config(dep: &Deployment) -> (Vec<u8>, [u8; 32]) {
     (data, program)
 }
 
-fn merkle_program(config_data: &[u8]) -> [u8; 32] {
-    native::config_field_32(config_data, native::CONFIG_OFFSET_MERKLE_PROGRAM_ID)
-}
-
-fn fetch_tree(
-    dep: &Deployment,
-    config_data: &[u8],
-    registration: &[u8; 32],
-) -> ([u8; 32], Vec<u8>) {
-    let main = native::tree_main_account_id(config_data, registration).unwrap();
-    let data = get_shard(&dep.sequencer, &main, &merkle_program(config_data))
-        .expect("derived tree-main PDA must hold the merkle program's shard");
-    (main, data)
-}
-
 fn chain_now_ms(dep: &Deployment) -> u64 {
     crate::fee_state::fetch_head_timestamp(&dep.sequencer)
         .unwrap_or_else(|e| panic!("head block timestamp from {}: {e}", dep.sequencer))
@@ -187,10 +163,6 @@ fn testnet_config_account_matches_deployment_and_bounds_decode() {
         "the config's shard is the registration program's"
     );
     assert_eq!(
-        bytes_to_hex(&merkle_program(&data)),
-        dep.merkle_program_id_hex
-    );
-    assert_eq!(
         bytes_to_hex(&native::config_field_32(
             &data,
             native::CONFIG_OFFSET_TREE_ID
@@ -206,6 +178,7 @@ fn testnet_config_account_matches_deployment_and_bounds_decode() {
     let grace = native::config_field_u32(&data, native::CONFIG_OFFSET_GRACE_DURATION);
     let min_rate = native::config_field_u64(&data, native::CONFIG_OFFSET_MIN_RATE_LIMIT);
     let max_rate = native::config_field_u64(&data, native::CONFIG_OFFSET_MAX_RATE_LIMIT);
+    let next_index = native::config_field_u64(&data, native::CONFIG_OFFSET_NEXT_INDEX);
     assert!(
         0 < min_rate && min_rate <= max_rate,
         "registry bounds {min_rate}..={max_rate}"
@@ -217,9 +190,14 @@ fn testnet_config_account_matches_deployment_and_bounds_decode() {
     );
     assert!(price > 0, "priced registration");
     assert!(active > 0 && grace > 0, "nonzero lifecycle durations");
+    assert!(
+        registrations <= next_index,
+        "{registrations} open memberships, but only {next_index} leaf indices assigned"
+    );
+    assert!(next_index <= rln_layouts::LEAF_CAPACITY);
     eprintln!(
-        "live config: {registrations} registrations, rate {current}/{max_total}, \
-         price {price}, active {active}, grace {grace}"
+        "live config: {registrations} registrations, next leaf {next_index}, rate \
+         {current}/{max_total}, price {price}, active {active}, grace {grace}"
     );
 }
 
@@ -227,23 +205,14 @@ fn testnet_config_account_matches_deployment_and_bounds_decode() {
 fn testnet_register_plan_derives_the_deployed_accounts() {
     let Some(dep) = testnet() else { return };
     let (config_data, owner) = fetch_config(&dep);
-    let (main, tree_main_data) = fetch_tree(&dep, &config_data, &owner);
 
-    let plan = native::register_plan(&config_data, &tree_main_data, &owner, &[0x11; 32]).unwrap();
+    let plan = native::register_plan(&config_data, &owner, &[0x11; 32]).unwrap();
     assert_eq!(
         plan.config_account_id, dep.config_account,
         "config PDA re-derivation must round-trip to the deployed account"
     );
-    assert_eq!(plan.tree_main_account_id, main);
-    assert_eq!(
-        bytes_to_hex(&plan.merkle_program_id),
-        dep.merkle_program_id_hex
-    );
-    assert!(
-        plan.next_leaf_index < (1u64 << rln_layouts::TREE_DEPTH),
-        "leaf index inside TREE_DEPTH"
-    );
-    eprintln!("live tree: next_leaf_index {}", plan.next_leaf_index);
+    assert!(plan.next_leaf_index <= rln_layouts::LEAF_CAPACITY);
+    eprintln!("live config: next_leaf_index {}", plan.next_leaf_index);
 }
 
 #[test]
@@ -263,74 +232,13 @@ fn testnet_head_block_timestamp_is_live_chain_time() {
 }
 
 #[test]
-fn testnet_valid_roots_come_from_the_live_tree() {
-    let Some(dep) = testnet() else { return };
-    let (config_data, owner) = fetch_config(&dep);
-    let (_, tree_main_data) = fetch_tree(&dep, &config_data, &owner);
-
-    let roots = native::get_valid_roots(&tree_main_data).unwrap();
-    assert!(!roots.is_empty());
-    assert!(roots.len() <= 1 + rln_layouts::ROOT_HISTORY_SIZE);
-    assert_ne!(roots[0], [0u8; 32], "current root");
-    eprintln!(
-        "live roots: {} in window, current {}",
-        roots.len(),
-        bytes_to_hex(&roots[0])
-    );
-}
-
-#[test]
-fn testnet_merkle_proof_recomputes_the_live_root() {
-    let Some(dep) = testnet() else { return };
-    let (config_data, owner) = fetch_config(&dep);
-    let (_, tree_main_data) = fetch_tree(&dep, &config_data, &owner);
-
-    let next = rln_layouts::TreeMainLayout::parse(&tree_main_data).next_index();
-    let leaf_index = next.saturating_sub(1);
-    let proofs = native::merkle_proofs_exec(&tree_main_data, &[leaf_index]).unwrap();
-    assert_eq!(proofs.len(), 1);
-    let proof = &proofs[0];
-    assert_eq!(proof.leaf_index, leaf_index);
-    assert_eq!(proof.depth as usize, proof.path_elements.len());
-    assert_eq!(proof.path_elements.len(), proof.path_indices.len());
-
-    let fr_of = |hex: &str| {
-        let bytes = hex_to_bytes32(hex).expect("32-byte node hex");
-        bytes_le_to_fr(&bytes).expect("field element")
-    };
-    let mut node = fr_of(&proof.leaf);
-    for (sibling_hex, &is_right) in proof.path_elements.iter().zip(&proof.path_indices) {
-        let sibling = fr_of(sibling_hex);
-        node = if is_right == 1 {
-            Hasher::<PoseidonHash>::hash_pair(sibling, node)
-        } else {
-            Hasher::<PoseidonHash>::hash_pair(node, sibling)
-        };
-    }
-    let recomputed = bytes_to_hex(&fr_to_bytes_le(&node));
-    assert_eq!(
-        recomputed, proof.root,
-        "path must hash back to the tree root"
-    );
-
-    let roots = native::get_valid_roots(&tree_main_data).unwrap();
-    assert!(
-        roots.iter().any(|r| bytes_to_hex(r) == proof.root),
-        "proof root inside the live valid-root window"
-    );
-    eprintln!("live proof: leaf {leaf_index} recomputes root {recomputed}");
-}
-
-#[test]
 fn testnet_membership_read_absent_or_decodes_with_live_state() {
     let Some(dep) = testnet() else { return };
     let (config_data, owner) = fetch_config(&dep);
-    let (_, tree_main_data) = fetch_tree(&dep, &config_data, &owner);
 
     let identity_keys = IdentityKeys::generate_seeded::<PoseidonHash, ChaCha20Rng>(&[0x5A; 32]);
     let id_commitment = fr_to_bytes_le(&identity_keys.id_commitment());
-    let plan =
-        native::register_plan(&config_data, &tree_main_data, &owner, &id_commitment).unwrap();
+    let plan = native::register_plan(&config_data, &owner, &id_commitment).unwrap();
 
     match get_shard(&dep.sequencer, &plan.membership_account_id, &owner) {
         None => eprintln!(
@@ -349,16 +257,20 @@ fn testnet_membership_read_absent_or_decodes_with_live_state() {
                 membership.rate_limit
                     <= native::config_field_u64(cfg, native::CONFIG_OFFSET_MAX_RATE_LIMIT)
             );
+            assert!(
+                membership.leaf_index < plan.next_leaf_index,
+                "leaf {} was assigned before the config's next_index {}",
+                membership.leaf_index,
+                plan.next_leaf_index
+            );
             let state = native::membership_status(
                 membership.grace_period_start_timestamp_ms,
                 membership.grace_period_duration_sec,
                 chain_now_ms(&dep),
             );
-            let leaf = native::registration_leaf(&membership.id_commitment, membership.rate_limit)
-                .and_then(|leaf| native::find_leaf_index(&tree_main_data, &leaf));
             eprintln!(
-                "live membership: leaf {leaf:?} rate {} state {state}",
-                membership.rate_limit
+                "live membership: leaf {} rate {} state {state}",
+                membership.leaf_index, membership.rate_limit
             );
         }
     }

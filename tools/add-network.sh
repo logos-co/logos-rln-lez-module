@@ -12,7 +12,7 @@ table="$(cd "$(dirname "$0")/.." && pwd)/rust-lib/networks.json"
 [[ "$reference" =~ ^[-_a-z0-9]{1,32}$ ]] \
     || { echo "reference must match [-_a-z0-9]{1,32}: $reference" >&2; exit 1; }
 
-for field in name sequencer config_account tree_id registration_program_id merkle_program_id; do
+for field in name sequencer config_account tree_id registration_program_id; do
     jq -e --arg f "$field" '.[$f] | strings | length > 0' "$descriptor" >/dev/null \
         || { echo "$descriptor has no $field" >&2; exit 1; }
 done
@@ -42,8 +42,7 @@ jq --arg r "$reference" --arg d "$description" --arg s "$sequencer" \
         deployment: .name,
         config_account,
         tree_id,
-        registration_program_id,
-        merkle_program_id
+        registration_program_id
     }) as $reg
     | if any(.networks[]; .reference == $r)
       then .networks |= map(if .reference == $r then .registries += [$reg] else . end)
