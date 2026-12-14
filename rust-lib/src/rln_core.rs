@@ -251,6 +251,20 @@ pub fn build_merkle_proof(main_data: &[u8], leaf_index: u64) -> Result<RlnMerkle
     })
 }
 
+pub(crate) fn config_account_id(
+    config_data: &[u8],
+    registration_program: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    if config_data.len() != CONFIG_STATE_SIZE {
+        return Err(format!(
+            "invalid config account data: expected {CONFIG_STATE_SIZE} bytes, got {}",
+            config_data.len()
+        ));
+    }
+    let tree_id = config_field_32(config_data, CONFIG_OFFSET_TREE_ID);
+    Ok(derive_pda(registration_program, &config_seed(&tree_id)))
+}
+
 pub fn tree_main_account_id(
     config_data: &[u8],
     registration_program: &[u8; 32],
@@ -677,6 +691,11 @@ mod tests {
             plan.config_account_id,
             derive_pda(&program, &combine_seeds(&[&label_seed("config"), &tree_id]))
         );
+        assert_eq!(
+            plan.config_account_id,
+            config_account_id(&config, &program).unwrap()
+        );
+        assert!(config_account_id(&config[..CONFIG_STATE_SIZE - 1], &program).is_err());
         assert_eq!(
             plan.membership_account_id,
             derive_pda(
