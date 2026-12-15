@@ -1,5 +1,5 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use rln_layouts::{config_seed, membership_seed, MembershipState};
+use rln_layouts::{config_seed, membership_seed, ConfigState, MembershipState};
 use sha2::{Digest, Sha256};
 
 const BN254_R_BE: [u8; 32] = [
@@ -28,21 +28,22 @@ pub fn check_register(
                 .into(),
         );
     }
-    let min = config_field_u64(config_data, CONFIG_OFFSET_MIN_RATE_LIMIT);
-    let max = config_field_u64(config_data, CONFIG_OFFSET_MAX_RATE_LIMIT);
+    let config = decode_config(config_data).map_err(|e| e.to_string())?;
+    let min = config.min_rate_limit;
+    let max = config.max_rate_limit;
     if !(min..=max).contains(&rate_limit) {
         return Err(format!(
             "invalid_rate_limit: {rate_limit} is outside the registry's {min}..={max}"
         ));
     }
-    let current = config_field_u64(config_data, CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT);
-    let max = config_field_u64(config_data, CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT);
+    let current = config.current_total_rate_limit;
+    let max = config.max_total_rate_limit;
     if current.saturating_add(rate_limit) > max {
         return Err(format!(
             "registry_full: {current} of {max} total rate limit is taken, {rate_limit} more does not fit"
         ));
     }
-    if config_field_u64(config_data, CONFIG_OFFSET_NEXT_INDEX) >= rln_layouts::LEAF_CAPACITY {
+    if config.next_index >= rln_layouts::LEAF_CAPACITY {
         return Err(format!(
             "tree_full: all {} leaf indices of the registry are assigned",
             rln_layouts::LEAF_CAPACITY
@@ -62,55 +63,19 @@ pub struct RlnRegisterPlan {
     pub price_per_unit: u128,
 }
 
-// Byte offsets of `rln_layouts::ConfigState` (rln-layouts 0.2.0, 136 bytes).
-pub const CONFIG_OFFSET_TREE_ID: usize = 0;
-pub const CONFIG_OFFSET_PRICE_PER_UNIT: usize = 32;
-pub const CONFIG_OFFSET_TREASURY_ACCOUNT_ID: usize = 48;
-pub const CONFIG_OFFSET_TOTAL_REGISTRATIONS: usize = 80;
-pub const CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT: usize = 88;
-pub const CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT: usize = 96;
-pub const CONFIG_OFFSET_ACTIVE_DURATION: usize = 104;
-pub const CONFIG_OFFSET_GRACE_DURATION: usize = 108;
-pub const CONFIG_OFFSET_MIN_RATE_LIMIT: usize = 112;
-pub const CONFIG_OFFSET_MAX_RATE_LIMIT: usize = 120;
-pub const CONFIG_OFFSET_NEXT_INDEX: usize = 128;
-
 pub const CONFIG_STATE_SIZE: usize = rln_layouts::state::CONFIG_STATE_SIZE;
 pub const MEMBERSHIP_STATE_SIZE: usize = rln_layouts::state::MEMBERSHIP_STATE_SIZE;
 
-// The offset table is written for a 136-byte ConfigState and `decode_membership`
-// for a 96-byte MembershipState; a layout crate of another size does not build.
+// `decode_config` expects a 136-byte ConfigState and `decode_membership`
+// a 96-byte MembershipState; a layout crate of another size does not build.
 const _: () = assert!(CONFIG_STATE_SIZE == 136);
 const _: () = assert!(MEMBERSHIP_STATE_SIZE == 96);
 
-pub fn config_field_32(config_data: &[u8], offset: usize) -> [u8; 32] {
-    config_data[offset..offset + 32]
-        .try_into()
-        .expect("invariant: a 32-byte range converts to [u8; 32]")
-}
-
-pub fn config_field_u32(config_data: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(
-        config_data[offset..offset + 4]
-            .try_into()
-            .expect("invariant: a 4-byte range converts to [u8; 4]"),
-    )
-}
-
-pub fn config_field_u64(config_data: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(
-        config_data[offset..offset + 8]
-            .try_into()
-            .expect("invariant: an 8-byte range converts to [u8; 8]"),
-    )
-}
-
-pub fn config_field_u128(config_data: &[u8], offset: usize) -> u128 {
-    u128::from_le_bytes(
-        config_data[offset..offset + 16]
-            .try_into()
-            .expect("invariant: a 16-byte range converts to [u8; 16]"),
-    )
+pub fn decode_config(config_data: &[u8]) -> Result<ConfigState, RlnError> {
+    if config_data.len() != CONFIG_STATE_SIZE {
+        return Err(RlnError::InvalidConfig);
+    }
+    ConfigState::try_from_slice(config_data).map_err(|_| RlnError::SerializationError)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,8 +124,11 @@ pub(crate) fn config_account_id(
             config_data.len()
         ));
     }
-    let tree_id = config_field_32(config_data, CONFIG_OFFSET_TREE_ID);
-    Ok(derive_pda(registration_program, &config_seed(&tree_id)))
+    let config = decode_config(config_data).map_err(|e| e.to_string())?;
+    Ok(derive_pda(
+        registration_program,
+        &config_seed(&config.tree_id),
+    ))
 }
 
 pub(crate) fn bytes_to_hex(data: &[u8]) -> String {
@@ -178,22 +146,18 @@ pub fn register_plan(
     registration_program: &[u8; 32],
     id_commitment: &[u8; 32],
 ) -> Result<RlnRegisterPlan, RlnError> {
-    if config_data.len() != CONFIG_STATE_SIZE {
-        return Err(RlnError::InvalidConfig);
-    }
-
-    let tree_id = config_field_32(config_data, CONFIG_OFFSET_TREE_ID);
+    let config = decode_config(config_data)?;
 
     Ok(RlnRegisterPlan {
-        config_account_id: derive_pda(registration_program, &config_seed(&tree_id)),
-        treasury_account_id: config_field_32(config_data, CONFIG_OFFSET_TREASURY_ACCOUNT_ID),
+        config_account_id: derive_pda(registration_program, &config_seed(&config.tree_id)),
+        treasury_account_id: config.treasury_account_id,
         membership_account_id: derive_pda(
             registration_program,
-            &membership_seed(&tree_id, id_commitment),
+            &membership_seed(&config.tree_id, id_commitment),
         ),
-        tree_id,
-        next_leaf_index: config_field_u64(config_data, CONFIG_OFFSET_NEXT_INDEX),
-        price_per_unit: config_field_u128(config_data, CONFIG_OFFSET_PRICE_PER_UNIT),
+        tree_id: config.tree_id,
+        next_leaf_index: config.next_index,
+        price_per_unit: config.price_per_unit,
     })
 }
 
@@ -239,10 +203,10 @@ pub fn membership_status(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rln_layouts::{combine_seeds, label_seed, ConfigState};
+    use rln_layouts::{combine_seeds, label_seed};
 
-    fn make_config_state() -> Vec<u8> {
-        let cfg = ConfigState {
+    fn make_config() -> ConfigState {
+        ConfigState {
             tree_id: [0x42; 32],
             price_per_unit: 77_000_000_000_000_000_000,
             treasury_account_id: [0x33; 32],
@@ -254,8 +218,11 @@ mod tests {
             min_rate_limit: 100,
             max_rate_limit: 600,
             next_index: 37,
-        };
-        borsh::to_vec(&cfg).unwrap()
+        }
+    }
+
+    fn make_config_state() -> Vec<u8> {
+        borsh::to_vec(&make_config()).unwrap()
     }
 
     fn make_membership() -> MembershipState {
@@ -271,41 +238,22 @@ mod tests {
     }
 
     #[test]
-    fn config_offsets_match_shared_layout() {
+    fn config_decodes_via_shared_layout() {
         let bytes = make_config_state();
-        assert_eq!(config_field_32(&bytes, CONFIG_OFFSET_TREE_ID), [0x42; 32]);
-        assert_eq!(
-            config_field_32(&bytes, CONFIG_OFFSET_TREASURY_ACCOUNT_ID),
-            [0x33; 32]
-        );
-        assert_eq!(
-            config_field_u128(&bytes, CONFIG_OFFSET_PRICE_PER_UNIT),
-            77_000_000_000_000_000_000
-        );
-        assert_eq!(
-            config_field_u64(&bytes, CONFIG_OFFSET_TOTAL_REGISTRATIONS),
-            12_345
-        );
-        assert_eq!(
-            config_field_u64(&bytes, CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT),
-            1_000_000
-        );
-        assert_eq!(
-            config_field_u64(&bytes, CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT),
-            4_242
-        );
-        assert_eq!(config_field_u32(&bytes, CONFIG_OFFSET_ACTIVE_DURATION), 100);
-        assert_eq!(config_field_u32(&bytes, CONFIG_OFFSET_GRACE_DURATION), 10);
-        assert_eq!(config_field_u64(&bytes, CONFIG_OFFSET_MIN_RATE_LIMIT), 100);
-        assert_eq!(config_field_u64(&bytes, CONFIG_OFFSET_MAX_RATE_LIMIT), 600);
-        assert_eq!(config_field_u64(&bytes, CONFIG_OFFSET_NEXT_INDEX), 37);
-        assert_eq!(
-            CONFIG_OFFSET_NEXT_INDEX + 8,
-            CONFIG_STATE_SIZE,
-            "the offset table must span the whole config, with nothing after it"
-        );
         assert_eq!(bytes.len(), 136);
         assert_eq!(bytes.len(), CONFIG_STATE_SIZE);
+        let cfg = decode_config(&bytes).unwrap();
+        assert_eq!(cfg.tree_id, [0x42; 32]);
+        assert_eq!(cfg.treasury_account_id, [0x33; 32]);
+        assert_eq!(cfg.price_per_unit, 77_000_000_000_000_000_000);
+        assert_eq!(cfg.total_registrations, 12_345);
+        assert_eq!(cfg.max_total_rate_limit, 1_000_000);
+        assert_eq!(cfg.current_total_rate_limit, 4_242);
+        assert_eq!(cfg.active_duration_for_new_memberships_sec, 100);
+        assert_eq!(cfg.grace_period_duration_for_new_memberships_sec, 10);
+        assert_eq!(cfg.min_rate_limit, 100);
+        assert_eq!(cfg.max_rate_limit, 600);
+        assert_eq!(cfg.next_index, 37);
     }
 
     #[test]
@@ -405,11 +353,9 @@ mod tests {
 
     #[test]
     fn check_register_refuses_what_the_guest_would() {
-        let config = make_config_state();
-        let (min_rate, max_rate) = (
-            config_field_u64(&config, CONFIG_OFFSET_MIN_RATE_LIMIT),
-            config_field_u64(&config, CONFIG_OFFSET_MAX_RATE_LIMIT),
-        );
+        let base = make_config();
+        let config = borsh::to_vec(&base).unwrap();
+        let (min_rate, max_rate) = (base.min_rate_limit, base.max_rate_limit);
         let good = [0x01u8; 32];
         assert!(check_register(&config, &good, min_rate).is_ok());
         assert!(check_register(&config, &good, max_rate).is_ok());
@@ -428,31 +374,29 @@ mod tests {
         assert!(check_register(&config, &good, max_rate + 1)
             .unwrap_err()
             .starts_with("invalid_rate_limit"));
-        let mut full = config;
-        let max = config_field_u64(&full, CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT);
-        full[CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT..CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT + 8]
-            .copy_from_slice(&max.to_le_bytes());
-        assert!(check_register(&full, &good, min_rate)
+        let mut full = make_config();
+        full.current_total_rate_limit = full.max_total_rate_limit;
+        let full_bytes = borsh::to_vec(&full).unwrap();
+        assert!(check_register(&full_bytes, &good, min_rate)
             .unwrap_err()
             .starts_with("registry_full"));
-        let mut no_leaf = make_config_state();
-        no_leaf[CONFIG_OFFSET_NEXT_INDEX..CONFIG_OFFSET_NEXT_INDEX + 8]
-            .copy_from_slice(&rln_layouts::LEAF_CAPACITY.to_le_bytes());
-        assert!(check_register(&no_leaf, &good, min_rate)
-            .unwrap_err()
-            .starts_with("tree_full"));
-        no_leaf[CONFIG_OFFSET_NEXT_INDEX..CONFIG_OFFSET_NEXT_INDEX + 8]
-            .copy_from_slice(&(rln_layouts::LEAF_CAPACITY - 1).to_le_bytes());
-        assert!(check_register(&no_leaf, &good, min_rate).is_ok());
+        let mut no_leaf = make_config();
+        no_leaf.next_index = rln_layouts::LEAF_CAPACITY;
+        assert!(
+            check_register(&borsh::to_vec(&no_leaf).unwrap(), &good, min_rate)
+                .unwrap_err()
+                .starts_with("tree_full")
+        );
+        no_leaf.next_index = rln_layouts::LEAF_CAPACITY - 1;
+        assert!(check_register(&borsh::to_vec(&no_leaf).unwrap(), &good, min_rate).is_ok());
     }
 
     #[test]
     fn check_register_reads_the_registry_bounds() {
-        let mut config = make_config_state();
-        config[CONFIG_OFFSET_MIN_RATE_LIMIT..CONFIG_OFFSET_MIN_RATE_LIMIT + 8]
-            .copy_from_slice(&20u64.to_le_bytes());
-        config[CONFIG_OFFSET_MAX_RATE_LIMIT..CONFIG_OFFSET_MAX_RATE_LIMIT + 8]
-            .copy_from_slice(&100u64.to_le_bytes());
+        let mut cfg = make_config();
+        cfg.min_rate_limit = 20;
+        cfg.max_rate_limit = 100;
+        let config = borsh::to_vec(&cfg).unwrap();
         let good = [0x01u8; 32];
         assert!(check_register(&config, &good, 20).is_ok());
         assert!(check_register(&config, &good, 100).is_ok());

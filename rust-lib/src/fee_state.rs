@@ -7,9 +7,15 @@ use crate::wallet;
 const REQUEST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"getFeeState","params":[]}"#;
 const HEAD_REQUEST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"getLastBlockId","params":[]}"#;
 
+#[cfg(not(test))]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
+#[cfg(not(test))]
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 const MAX_REPLY: u64 = 1024 * 1024;
 
@@ -77,6 +83,10 @@ pub(crate) fn fetch_head_timestamp(sequencer: &str) -> Result<u64, String> {
     })
     .to_string();
     let result = rpc_result(sequencer, &body, MAX_BLOCK_REPLY)?;
+    decode_block_timestamp(head, &result)
+}
+
+fn decode_block_timestamp(head: u64, result: &serde_json::Value) -> Result<u64, String> {
     if result.is_null() {
         return Err(format!("block {head} is missing"));
     }
@@ -138,8 +148,12 @@ fn post(url: &str, body: &str) -> Result<String, String> {
 }
 
 fn rpc_result(url: &str, body: &str, cap: u64) -> Result<serde_json::Value, String> {
-    let mut reply: serde_json::Value = serde_json::from_str(&post_capped(url, body, cap)?)
-        .map_err(|e| format!("reply parse: {e}"))?;
+    parse_rpc_result(&post_capped(url, body, cap)?)
+}
+
+fn parse_rpc_result(body: &str) -> Result<serde_json::Value, String> {
+    let mut reply: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("reply parse: {e}"))?;
     if let Some(error) = reply.get("error") {
         return Err(format!("RPC error {error}"));
     }
@@ -169,10 +183,67 @@ fn result_object(body: &str) -> Result<serde_json::Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{ErrorKind, Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
+    use std::time::Instant;
 
     const QUOTE: &str = r#"{"height":15082,"base_fee_exec":8,"base_fee_stor":8,"next_base_fee_exec_floor":8,"next_base_fee_exec_ceiling":9,"next_base_fee_stor_floor":8,"next_base_fee_stor_ceiling":9,"max_gas_exec":10000000,"max_gas_stor":1000000}"#;
+
+    const ACCEPT_TIMEOUT: Duration = Duration::from_secs(2);
+    const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+    fn loopback_available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            let listener = match TcpListener::bind("127.0.0.1:0") {
+                Ok(l) => l,
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => return false,
+                Err(e) => panic!("loopback probe bind failed: {e}"),
+            };
+            let addr = listener.local_addr().unwrap();
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+                Ok(_stream) => true,
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => false,
+                Err(e) => panic!("loopback probe connect failed: {e}"),
+            }
+        })
+    }
+
+    fn bind_loopback() -> Option<TcpListener> {
+        if !loopback_available() {
+            return None;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Some(listener)
+    }
+
+    fn accept_within(
+        listener: &TcpListener,
+        stop: &AtomicBool,
+        timeout: Duration,
+    ) -> Option<TcpStream> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((conn, _)) => {
+                    conn.set_nonblocking(false).unwrap();
+                    conn.set_read_timeout(Some(SOCKET_IO_TIMEOUT)).unwrap();
+                    conn.set_write_timeout(Some(SOCKET_IO_TIMEOUT)).unwrap();
+                    return Some(conn);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        }
+    }
 
     fn ok_reply(body: &str) -> Vec<u8> {
         format!(
@@ -234,35 +305,74 @@ mod tests {
         assert!(result_of(missing).is_err());
         assert!(result_of(r#"{"jsonrpc":"2.0","id":1,"result":8}"#).is_err());
         assert!(result_of("garbage").is_err());
+        assert!(parse_rpc_result(missing).is_err());
+        assert!(parse_rpc_result(r#"{"jsonrpc":"2.0","id":1}"#).is_err());
+        assert!(parse_rpc_result("garbage").is_err());
+        assert_eq!(
+            parse_rpc_result(r#"{"jsonrpc":"2.0","id":1,"result":41}"#).unwrap(),
+            serde_json::json!(41)
+        );
+    }
+
+    #[test]
+    fn accept_within_bounds_wait_when_no_client_connects() {
+        let listener = match TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("bind failed: {e}"),
+        };
+        listener.set_nonblocking(true).unwrap();
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        assert!(accept_within(&listener, &stop, Duration::from_millis(50)).is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "bounded accept must return promptly without hanging"
+        );
     }
 
     #[test]
     fn a_non_200_reply_is_an_error() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let Some(listener) = bind_loopback() else {
+            return;
+        };
         let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
         let server = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
+            let Some(mut conn) = accept_within(&listener, &stop_srv, ACCEPT_TIMEOUT) else {
+                return false;
+            };
             let mut chunk = [0u8; 4096];
             let _ = conn.read(&mut chunk).unwrap();
             conn.write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n")
                 .unwrap();
+            true
         });
-        assert!(fetch(&format!("http://127.0.0.1:{port}/")).is_err());
-        server.join().unwrap();
+        let err = fetch(&format!("http://127.0.0.1:{port}/")).unwrap_err();
+        stop.store(true, Ordering::Relaxed);
+        assert!(server.join().unwrap(), "mock server accepted the request");
+        assert!(err.contains("503"), "expected 503 error, got: {err}");
     }
 
     #[test]
     fn a_round_trip_against_a_local_server() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let Some(listener) = bind_loopback() else {
+            return;
+        };
         let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
         let server = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
+            let mut conn = accept_within(&listener, &stop_srv, ACCEPT_TIMEOUT)
+                .expect("client connected within timeout");
             let request = read_request(&mut conn);
             let rpc = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{QUOTE}}}"#);
             conn.write_all(&ok_reply(&rpc)).unwrap();
             request
         });
         let out = fetch(&format!("http://127.0.0.1:{port}/")).unwrap();
+        stop.store(true, Ordering::Relaxed);
         let request = server.join().unwrap();
         assert!(request.starts_with("POST / HTTP/1.1\r\n"), "{request}");
         assert!(request.ends_with(REQUEST), "{request}");
@@ -271,11 +381,11 @@ mod tests {
 
     #[test]
     fn nothing_listening_is_an_error_not_a_hang() {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let Some(listener) = bind_loopback() else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
         assert!(fetch(&format!("http://127.0.0.1:{port}/")).is_err());
     }
 
@@ -307,17 +417,42 @@ mod tests {
     }
 
     #[test]
+    fn decode_block_timestamp_handles_valid_missing_and_malformed_results() {
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(borsh_block(1_700_000_000_123));
+        assert_eq!(
+            decode_block_timestamp(41, &serde_json::json!(encoded)).unwrap(),
+            1_700_000_000_123
+        );
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!("not base64!"),
+            serde_json::json!({"header": {}}),
+            serde_json::json!(base64::engine::general_purpose::STANDARD.encode(borsh_block(0))),
+            serde_json::json!(base64::engine::general_purpose::STANDARD.encode([0u8; 79])),
+        ] {
+            assert!(decode_block_timestamp(3, &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn the_head_timestamp_is_read_in_two_calls() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let Some(listener) = bind_loopback() else {
+            return;
+        };
         let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
         let server = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
+            let mut conn = accept_within(&listener, &stop_srv, ACCEPT_TIMEOUT)
+                .expect("first client connected");
             let first = read_request(&mut conn);
             assert!(first.ends_with(HEAD_REQUEST), "{first}");
             conn.write_all(&ok_reply(r#"{"jsonrpc":"2.0","id":1,"result":41}"#))
                 .unwrap();
             drop(conn);
-            let (mut conn, _) = listener.accept().unwrap();
+            let mut conn = accept_within(&listener, &stop_srv, ACCEPT_TIMEOUT)
+                .expect("second client connected");
             let second = read_request(&mut conn);
             assert!(second.contains(r#""method":"getBlock""#), "{second}");
             assert!(second.contains(r#""params":[41]"#), "{second}");
@@ -329,6 +464,7 @@ mod tests {
             .unwrap();
         });
         let timestamp = fetch_head_timestamp(&format!("http://127.0.0.1:{port}/")).unwrap();
+        stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
         assert_eq!(timestamp, 1_700_000_000_123);
     }
@@ -336,24 +472,37 @@ mod tests {
     #[test]
     fn a_missing_or_malformed_block_is_no_time() {
         for result in [r#"null"#, r#""not base64!""#, r#"{"header":{}}"#] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let Some(listener) = bind_loopback() else {
+                return;
+            };
             let port = listener.local_addr().unwrap().port();
             let reply = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
             let server = std::thread::spawn(move || {
-                let (mut conn, _) = listener.accept().unwrap();
+                let Some(mut conn) = accept_within(&listener, &stop_srv, ACCEPT_TIMEOUT) else {
+                    return false;
+                };
                 read_request(&mut conn);
                 conn.write_all(&ok_reply(r#"{"jsonrpc":"2.0","id":1,"result":3}"#))
                     .unwrap();
                 drop(conn);
-                let (mut conn, _) = listener.accept().unwrap();
+                let Some(mut conn) = accept_within(&listener, &stop_srv, ACCEPT_TIMEOUT) else {
+                    return false;
+                };
                 read_request(&mut conn);
                 conn.write_all(&ok_reply(&reply)).unwrap();
+                true
             });
             assert!(
                 fetch_head_timestamp(&format!("http://127.0.0.1:{port}/")).is_err(),
                 "{result}"
             );
-            server.join().unwrap();
+            stop.store(true, Ordering::Relaxed);
+            assert!(
+                server.join().unwrap(),
+                "mock server served both requests for {result}"
+            );
         }
     }
 }

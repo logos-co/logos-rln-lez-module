@@ -725,8 +725,12 @@ fn reconcile_table_sequencer(home: &Path, binding: &Binding) -> Result<(), Strin
     {
         return Ok(());
     }
-    let updated = update_config_sequencer(&raw, &entry.sequencer)
-        .map_err(|e| format!("update {} for table network '{network}': {e}", config_path.display()))?;
+    let updated = update_config_sequencer(&raw, &entry.sequencer).map_err(|e| {
+        format!(
+            "update {} for table network '{network}': {e}",
+            config_path.display()
+        )
+    })?;
     write_atomic(&config_path, &updated)?;
     eprintln!(
         "lez-rln wallet: updated {} sequencer for table network '{network}' from {} to {}",

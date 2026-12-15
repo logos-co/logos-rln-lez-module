@@ -378,8 +378,13 @@ fn verify_config_context(
             ));
         }
         let expected_tree_id = parse_expected("tree_id", &expected.tree_id)?;
-        let actual_tree_id =
-            native::config_field_32(config_data, native::CONFIG_OFFSET_TREE_ID);
+        let config_state = native::decode_config(config_data).map_err(|e| {
+            RegistryProblem::new(
+                "unexpected_layout",
+                format!("config account {}: {e}", bytes_to_hex(config)),
+            )
+        })?;
+        let actual_tree_id = config_state.tree_id;
         if actual_tree_id != expected_tree_id {
             return Err(RegistryProblem::new(
                 "unexpected_layout",
@@ -785,10 +790,7 @@ enum ResubmitOutcome<T> {
     Failed,
 }
 
-fn apply_resubmit_outcome<T>(
-    resubmits: &mut u32,
-    outcome: Result<T, &str>,
-) -> ResubmitOutcome<T> {
+fn apply_resubmit_outcome<T>(resubmits: &mut u32, outcome: Result<T, &str>) -> ResubmitOutcome<T> {
     match outcome {
         Ok(sent) => {
             *resubmits += 1;
@@ -1132,22 +1134,18 @@ impl RlnLezModule for RlnLezModuleImpl {
         let Some(ctx) = resolve_config_context(&config_account_id, "get_registry_bounds") else {
             return String::new();
         };
-        let cfg = &ctx.config_data;
+        let Ok(cfg) = native::decode_config(&ctx.config_data) else {
+            return String::new();
+        };
         serde_json::json!({
-            "active_duration":
-                native::config_field_u32(cfg, native::CONFIG_OFFSET_ACTIVE_DURATION),
-            "current_total_rate_limit":
-                native::config_field_u64(cfg, native::CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT),
-            "grace_period_duration":
-                native::config_field_u32(cfg, native::CONFIG_OFFSET_GRACE_DURATION),
-            "max_rate_limit": native::config_field_u64(cfg, native::CONFIG_OFFSET_MAX_RATE_LIMIT),
-            "max_total_rate_limit":
-                native::config_field_u64(cfg, native::CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT),
-            "min_rate_limit": native::config_field_u64(cfg, native::CONFIG_OFFSET_MIN_RATE_LIMIT),
-            "price_per_unit":
-                native::config_field_u128(cfg, native::CONFIG_OFFSET_PRICE_PER_UNIT).to_string(),
-            "total_registrations":
-                native::config_field_u64(cfg, native::CONFIG_OFFSET_TOTAL_REGISTRATIONS),
+            "active_duration": cfg.active_duration_for_new_memberships_sec,
+            "current_total_rate_limit": cfg.current_total_rate_limit,
+            "grace_period_duration": cfg.grace_period_duration_for_new_memberships_sec,
+            "max_rate_limit": cfg.max_rate_limit,
+            "max_total_rate_limit": cfg.max_total_rate_limit,
+            "min_rate_limit": cfg.min_rate_limit,
+            "price_per_unit": cfg.price_per_unit.to_string(),
+            "total_registrations": cfg.total_registrations,
         })
         .to_string()
     }
@@ -1286,12 +1284,16 @@ mod tests {
             .err()
             .expect("cross-network conflict");
         assert_eq!(cross.status, "network_conflict");
-        assert!(cross.detail.contains("on network devnet") && cross.detail.contains("bound to testnet"));
+        assert!(
+            cross.detail.contains("on network devnet") && cross.detail.contains("bound to testnet")
+        );
         let unlisted = validate_config_for_binding(&table_devnet, &unlisted_config)
             .err()
             .expect("table-bound home must refuse unlisted config");
         assert_eq!(unlisted.status, "network_conflict");
-        assert!(unlisted.detail.contains("not listed for table network devnet"));
+        assert!(unlisted
+            .detail
+            .contains("not listed for table network devnet"));
 
         let env_devnet = wallet::HomeBinding::Recorded {
             network: "devnet".to_owned(),
@@ -1359,31 +1361,23 @@ mod tests {
             hex::account_id_bytes(&reg.config_account),
             "listed devnet config matches derived config PDA"
         );
-        assert!(verify_config_context(
-            &good_config,
-            &expected_reg,
-            &good_data,
-            Some(reg),
-            None,
-        )
-        .is_ok());
+        assert!(
+            verify_config_context(&good_config, &expected_reg, &good_data, Some(reg), None,)
+                .is_ok()
+        );
 
         let wrong_reg = [0xAA; 32];
         let forged_reg_config = native::config_account_id(&good_data, &wrong_reg).unwrap();
-        let err = verify_config_context(
-            &forged_reg_config,
-            &wrong_reg,
-            &good_data,
-            Some(reg),
-            None,
-        )
-        .unwrap_err();
+        let err =
+            verify_config_context(&forged_reg_config, &wrong_reg, &good_data, Some(reg), None)
+                .unwrap_err();
         assert_eq!(err.status, "unexpected_layout");
         assert!(err.detail.contains("registration program"));
 
         let wrong_tree = [0xCC; 32];
         let wrong_tree_data = make_test_config_bytes(wrong_tree);
-        let forged_tree_config = native::config_account_id(&wrong_tree_data, &expected_reg).unwrap();
+        let forged_tree_config =
+            native::config_account_id(&wrong_tree_data, &expected_reg).unwrap();
         let err = verify_config_context(
             &forged_tree_config,
             &expected_reg,
@@ -1407,7 +1401,10 @@ mod tests {
         let wrong_config = [0x99; 32];
         let err = verify_config_context(&wrong_config, &reg_prog, &data, None, None).unwrap_err();
         assert_eq!(err.status, "unexpected_layout");
-        assert_eq!(err.detail, "config account does not match derived config PDA");
+        assert_eq!(
+            err.detail,
+            "config account does not match derived config PDA"
+        );
     }
 
     #[test]
@@ -1434,12 +1431,15 @@ mod tests {
         }
 
         assert!(validate_program_allowlist(Some(&reg_hex), &reg_prog).is_ok());
-        assert!(
-            validate_program_allowlist(Some(&format!("0x{}", reg_hex.to_ascii_uppercase())), &reg_prog)
-                .is_ok()
-        );
+        assert!(validate_program_allowlist(
+            Some(&format!("0x{}", reg_hex.to_ascii_uppercase())),
+            &reg_prog
+        )
+        .is_ok());
         assert!(validate_program_allowlist(Some(&reg_b58), &reg_prog).is_ok());
-        assert!(validate_program_allowlist(Some(&format!("{other_hex},{reg_hex}")), &reg_prog).is_ok());
+        assert!(
+            validate_program_allowlist(Some(&format!("{other_hex},{reg_hex}")), &reg_prog).is_ok()
+        );
 
         let mismatch_reg = validate_program_allowlist(Some(&other_hex), &reg_prog).unwrap_err();
         assert_eq!(mismatch_reg.status, "network_conflict");
@@ -1509,8 +1509,7 @@ mod tests {
             let reply =
                 RlnLezModuleImpl.register_member(String::new(), String::new(), "00".repeat(32), -1);
             assert_eq!(
-                reply,
-                r#"{"error":"invalid_rate_limit: -1 is negative"}"#,
+                reply, r#"{"error":"invalid_rate_limit: -1 is negative"}"#,
                 "caller {ok}"
             );
         }
@@ -1592,7 +1591,10 @@ mod tests {
     #[test]
     fn register_watch_separates_not_included_from_included_reverted() {
         let mut not_included = 0u32;
-        assert_eq!(watch_poll_step(None, &mut not_included), WatchAction::Continue);
+        assert_eq!(
+            watch_poll_step(None, &mut not_included),
+            WatchAction::Continue
+        );
         assert_eq!(not_included, 0);
 
         for expected in 1..REG_DROPPED_POLLS {

@@ -162,23 +162,18 @@ fn testnet_config_account_matches_deployment_and_bounds_decode() {
         dep.registration_program_id_hex,
         "the config's shard is the registration program's"
     );
-    assert_eq!(
-        bytes_to_hex(&native::config_field_32(
-            &data,
-            native::CONFIG_OFFSET_TREE_ID
-        )),
-        dep.tree_id_hex
-    );
+    let cfg = native::decode_config(&data).unwrap();
+    assert_eq!(bytes_to_hex(&cfg.tree_id), dep.tree_id_hex);
 
-    let max_total = native::config_field_u64(&data, native::CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT);
-    let current = native::config_field_u64(&data, native::CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT);
-    let price = native::config_field_u128(&data, native::CONFIG_OFFSET_PRICE_PER_UNIT);
-    let registrations = native::config_field_u64(&data, native::CONFIG_OFFSET_TOTAL_REGISTRATIONS);
-    let active = native::config_field_u32(&data, native::CONFIG_OFFSET_ACTIVE_DURATION);
-    let grace = native::config_field_u32(&data, native::CONFIG_OFFSET_GRACE_DURATION);
-    let min_rate = native::config_field_u64(&data, native::CONFIG_OFFSET_MIN_RATE_LIMIT);
-    let max_rate = native::config_field_u64(&data, native::CONFIG_OFFSET_MAX_RATE_LIMIT);
-    let next_index = native::config_field_u64(&data, native::CONFIG_OFFSET_NEXT_INDEX);
+    let max_total = cfg.max_total_rate_limit;
+    let current = cfg.current_total_rate_limit;
+    let price = cfg.price_per_unit;
+    let registrations = cfg.total_registrations;
+    let active = cfg.active_duration_for_new_memberships_sec;
+    let grace = cfg.grace_period_duration_for_new_memberships_sec;
+    let min_rate = cfg.min_rate_limit;
+    let max_rate = cfg.max_rate_limit;
+    let next_index = cfg.next_index;
     assert!(
         0 < min_rate && min_rate <= max_rate,
         "registry bounds {min_rate}..={max_rate}"
@@ -248,15 +243,9 @@ fn testnet_membership_read_absent_or_decodes_with_live_state() {
         Some(data) => {
             let membership = native::decode_membership(&data).unwrap();
             assert_eq!(membership.id_commitment, id_commitment);
-            let cfg = &config_data;
-            assert!(
-                membership.rate_limit
-                    >= native::config_field_u64(cfg, native::CONFIG_OFFSET_MIN_RATE_LIMIT)
-            );
-            assert!(
-                membership.rate_limit
-                    <= native::config_field_u64(cfg, native::CONFIG_OFFSET_MAX_RATE_LIMIT)
-            );
+            let cfg = native::decode_config(&config_data).unwrap();
+            assert!(membership.rate_limit >= cfg.min_rate_limit);
+            assert!(membership.rate_limit <= cfg.max_rate_limit);
             assert!(
                 membership.leaf_index < plan.next_leaf_index,
                 "leaf {} was assigned before the config's next_index {}",
