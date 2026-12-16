@@ -557,6 +557,13 @@ impl serde::Serialize for Yes {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Certainty {
+    NotSubmitted,
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(untagged)]
 enum RegisterReply {
@@ -573,7 +580,36 @@ enum RegisterReply {
     },
     Refused {
         error: String,
+        code: &'static str,
+        certainty: Certainty,
+        retryable: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        unconfirmed: bool,
     },
+}
+
+fn classify_send_error(why: &str) -> (&'static str, Certainty, bool) {
+    if why.starts_with("sequencer:") {
+        // wallet_core_ffi collapses deterministic sequencer rejections and 60s HTTP timeouts
+        // into ffi::NETWORK_ERROR (see kata 70a5); treat as unknown + retryable until split.
+        ("sequencer_network_error", Certainty::Unknown, true)
+    } else if why == "no tx_hash in the send reply" {
+        ("missing_tx_hash", Certainty::Unknown, true)
+    } else if why == "chain time unavailable" {
+        ("chain_time_unavailable", Certainty::NotSubmitted, true)
+    } else if why == "no reply from the wallet" {
+        ("wallet_unavailable", Certainty::NotSubmitted, true)
+    } else if why.starts_with("insufficient_balance:") {
+        ("insufficient_balance", Certainty::NotSubmitted, false)
+    } else if why.starts_with("would_revert:") {
+        ("would_revert", Certainty::NotSubmitted, false)
+    } else if why.starts_with("no_signing_key:") {
+        ("no_signing_key", Certainty::NotSubmitted, false)
+    } else if why.starts_with("pda_mismatch:") {
+        ("pda_mismatch", Certainty::NotSubmitted, false)
+    } else {
+        ("send_failed", Certainty::NotSubmitted, false)
+    }
 }
 
 impl RegisterReply {
@@ -586,8 +622,28 @@ impl RegisterReply {
         }
     }
 
+    fn refused_typed(
+        why: impl Into<String>,
+        code: &'static str,
+        certainty: Certainty,
+        retryable: bool,
+    ) -> Self {
+        Self::Refused {
+            error: why.into(),
+            code,
+            certainty,
+            retryable,
+            unconfirmed: certainty == Certainty::Unknown,
+        }
+    }
+
     fn refused(why: impl Into<String>) -> Self {
-        Self::Refused { error: why.into() }
+        Self::refused_typed(why, "refused", Certainty::NotSubmitted, false)
+    }
+
+    fn send_failed(why: &str) -> Self {
+        let (code, certainty, retryable) = classify_send_error(why);
+        Self::refused_typed(format!("send_failed: {why}"), code, certainty, retryable)
     }
 
     fn to_json(&self) -> String {
@@ -778,15 +834,9 @@ fn preflight_abort_log(who: &str, tx_hash: &str, reason: ResendReason, why: &str
     }
 }
 
-fn is_nonce_already_pending(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("already pending") && lower.contains("nonce")
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum ResubmitOutcome<T> {
     Submitted(T),
-    StillPendingInMempool,
     Failed,
 }
 
@@ -796,7 +846,6 @@ fn apply_resubmit_outcome<T>(resubmits: &mut u32, outcome: Result<T, &str>) -> R
             *resubmits += 1;
             ResubmitOutcome::Submitted(sent)
         }
-        Err(why) if is_nonce_already_pending(why) => ResubmitOutcome::StillPendingInMempool,
         Err(_) => ResubmitOutcome::Failed,
     }
 }
@@ -858,14 +907,6 @@ fn register_watch(mut w: RegisterWatch) {
             send_attempt.as_ref().map_err(String::as_str),
         ) {
             ResubmitOutcome::Submitted(_) => send_attempt.expect("Ok branch"),
-            ResubmitOutcome::StillPendingInMempool => {
-                eprintln!(
-                    "{WHO}: tx {} is still pending in the sequencer mempool (nonce already \
-                     pending) — continuing to watch without counting a re-send",
-                    w.tx_hash
-                );
-                continue;
-            }
             ResubmitOutcome::Failed => continue,
         };
         let reply = RegisterReply::pending(plan.next_leaf_index, w.rate_limit, Some(&send_result));
@@ -1040,7 +1081,7 @@ impl RlnLezModule for RlnLezModuleImpl {
             Err(why) => {
                 release_session_reg_slot(&SESSION_REGISTRATIONS, reserved_session_slot);
                 reg_in_flight(|m| m.remove(&reg_key));
-                return RegisterReply::refused(format!("send_failed: {why}")).to_json();
+                return RegisterReply::send_failed(&why).to_json();
             }
         };
 
@@ -1217,7 +1258,19 @@ mod tests {
         );
         assert_eq!(
             RegisterReply::refused("send_failed: key not found").to_json(),
-            r#"{"error":"send_failed: key not found"}"#
+            r#"{"certainty":"not_submitted","code":"refused","error":"send_failed: key not found","retryable":false}"#
+        );
+        assert_eq!(
+            RegisterReply::send_failed("sequencer: the transaction was not accepted").to_json(),
+            r#"{"certainty":"unknown","code":"sequencer_network_error","error":"send_failed: sequencer: the transaction was not accepted","retryable":true,"unconfirmed":true}"#
+        );
+        assert_eq!(
+            RegisterReply::send_failed("chain time unavailable").to_json(),
+            r#"{"certainty":"not_submitted","code":"chain_time_unavailable","error":"send_failed: chain time unavailable","retryable":true}"#
+        );
+        assert_eq!(
+            RegisterReply::send_failed("would_revert: simulated").to_json(),
+            r#"{"certainty":"not_submitted","code":"would_revert","error":"send_failed: would_revert: simulated","retryable":false}"#
         );
     }
 
@@ -1225,7 +1278,10 @@ mod tests {
     fn a_negative_rate_is_refused_as_invalid_rate_limit() {
         let reply =
             RlnLezModuleImpl.register_member(String::new(), String::new(), "00".repeat(32), -1);
-        assert_eq!(reply, r#"{"error":"invalid_rate_limit: -1 is negative"}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(parsed["error"], "invalid_rate_limit: -1 is negative");
+        assert_eq!(parsed["certainty"], "not_submitted");
+        assert_eq!(parsed["retryable"], false);
     }
 
     #[test]
@@ -1508,10 +1564,13 @@ mod tests {
             let _guard = CallerGuard::push(ok);
             let reply =
                 RlnLezModuleImpl.register_member(String::new(), String::new(), "00".repeat(32), -1);
+            let doc: serde_json::Value = serde_json::from_str(&reply).unwrap();
             assert_eq!(
-                reply, r#"{"error":"invalid_rate_limit: -1 is negative"}"#,
+                doc["error"], "invalid_rate_limit: -1 is negative",
                 "caller {ok}"
             );
+            assert_eq!(doc["certainty"], "not_submitted");
+            assert_eq!(doc["retryable"], false);
         }
     }
 
@@ -1580,11 +1639,14 @@ mod tests {
                 "01".repeat(32),
                 100,
             );
+            let doc: serde_json::Value = serde_json::from_str(&reply).unwrap();
             assert_eq!(
-                reply,
-                r#"{"error":"unauthorized_payer: register_member only pays from the module's own payer"}"#,
+                doc["error"],
+                "unauthorized_payer: register_member only pays from the module's own payer",
                 "payer {foreign}"
             );
+            assert_eq!(doc["certainty"], "not_submitted");
+            assert_eq!(doc["retryable"], false);
         }
     }
 
@@ -1637,18 +1699,10 @@ mod tests {
     }
 
     #[test]
-    fn register_watch_only_counts_resubmits_on_success_and_detects_pending_nonce() {
+    fn register_watch_only_counts_resubmits_on_success() {
         let mut resubmits = 0u32;
 
-        // Sequencer reporting nonce already pending proves original tx is still in mempool.
-        let pending = apply_resubmit_outcome::<&str>(
-            &mut resubmits,
-            Err("Account 0x1234 nonce 7 is already pending in mempool"),
-        );
-        assert_eq!(pending, ResubmitOutcome::StillPendingInMempool);
-        assert_eq!(resubmits, 0);
-
-        // Generic send failure does not burn a resubmit either.
+        // Failed submit does not burn a resubmit.
         let failed = apply_resubmit_outcome::<&str>(
             &mut resubmits,
             Err("sequencer: the transaction was not accepted"),
