@@ -150,13 +150,28 @@ module rln_lez_module {
   ; range (min_rate_limit..=max_rate_limit, set when its config was
   ; initialised — two registries on one program deployment may differ) plus
   ; the capacity/pricing/duration fields, all read from ConfigState by offset.
+  ; Accepts raw hex, base58, or CAIP-10 (`logos:<net>:<account>`) config ids.
   ; price_per_unit is a decimal STRING (u128 exceeds JSON number precision)
   ; and is denominated in NATIVE balance. {"active_duration":N,
-  ; "current_total_rate_limit":N,"grace_period_duration":N,"max_rate_limit":N,
-  ; "max_total_rate_limit":N,"min_rate_limit":N,"price_per_unit":"<decimal>",
+  ; "current_total_rate_limit":N,"fee_quote_available":b,
+  ; "fee_reserve":"<decimal>"?,"grace_period_duration":N,"max_rate_limit":N,
+  ; "max_total_cost":"<decimal>"?,"max_total_rate_limit":N,"min_rate_limit":N,
+  ; "min_total_cost":"<decimal>"?,"price_per_unit":"<decimal>",
   ; "total_registrations":N}; "" on error. active_duration and
-  ; grace_period_duration are SECONDS.
+  ; grace_period_duration are SECONDS. fee_reserve, min_total_cost, and
+  ; max_total_cost are present when fee_quote_available is true.
   method get_registry_bounds(config_account_id: tstr) -> tstr
+
+  ; Registration cost & rate-bounds quote for a candidate rate_limit against a
+  ; registry config (raw hex, base58, or CAIP-10). Reuses the exact fee-reserve
+  ; formula used by register_member's affordability preflight.
+  ; {"config_account":hex64,"rate_limit":N,"min_rate_limit":N,
+  ; "max_rate_limit":N,"within_bounds":b,"price_per_unit":"<decimal>",
+  ; "price":"<decimal>","fee_quote_available":b,"fee_reserve":"<decimal>"?,
+  ; "total_cost":"<decimal>"?}; {"error":"..."} on invalid account or
+  ; unreadable config. fee_reserve and total_cost are omitted when
+  ; fee_quote_available is false.
+  method estimate_registration_cost(config_account_id: tstr, rate_limit: uint) -> tstr
 
   ; Whether this module's wallet is open and usable, and which account it
   ; pays with:

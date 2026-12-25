@@ -177,13 +177,38 @@ fn logged_context(
     context.map_err(|p| eprintln!("{who}: {}", p.detail)).ok()
 }
 
+fn strip_caip10_account(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if !trimmed.contains(':') {
+        return Some(trimmed);
+    }
+    let mut parts = trimmed.split(':');
+    let ns = parts.next()?;
+    let reference = parts.next()?;
+    let account = parts.next()?;
+    if parts.next().is_some()
+        || ns.is_empty()
+        || reference.is_empty()
+        || account.is_empty()
+        || !ns.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !reference
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(account)
+}
+
 fn config_account(config_account_id: &str) -> Result<[u8; 32], RegistryProblem> {
-    resolve_account(config_account_id).ok_or_else(|| {
-        RegistryProblem::new(
-            "invalid",
-            format!("'{config_account_id}' is not an account id"),
-        )
-    })
+    strip_caip10_account(config_account_id)
+        .and_then(resolve_account)
+        .ok_or_else(|| {
+            RegistryProblem::new(
+                "invalid",
+                format!("'{config_account_id}' is not an account id"),
+            )
+        })
 }
 
 fn config_context(config: &[u8; 32]) -> Result<RlnConfigContext, RegistryProblem> {
@@ -660,6 +685,94 @@ struct RegisterWatch {
 
 const REGISTER_DATA_ALLOWANCE: u128 = 100_000;
 
+fn fee_reserve_from_quote(quote: Option<&serde_json::Value>) -> Option<u128> {
+    let quote = quote?;
+    let exec = quote
+        .get("next_base_fee_exec_ceiling")
+        .and_then(serde_json::Value::as_u64)
+        .map(u128::from)?;
+    let stor = quote
+        .get("next_base_fee_stor_ceiling")
+        .and_then(serde_json::Value::as_u64)
+        .map(u128::from)?;
+    Some(
+        u128::from(wallet::GAS_LIMIT)
+            .saturating_mul(exec)
+            .saturating_add(REGISTER_DATA_ALLOWANCE.saturating_mul(stor)),
+    )
+}
+
+fn build_registry_bounds_json(config_data: &[u8], fee_quote: Option<&serde_json::Value>) -> String {
+    let min_rate_limit =
+        native::config_field_u64(config_data, native::CONFIG_OFFSET_MIN_RATE_LIMIT);
+    let max_rate_limit =
+        native::config_field_u64(config_data, native::CONFIG_OFFSET_MAX_RATE_LIMIT);
+    let price_per_unit =
+        native::config_field_u128(config_data, native::CONFIG_OFFSET_PRICE_PER_UNIT);
+    let fee_reserve = fee_reserve_from_quote(fee_quote);
+    let mut out = serde_json::json!({
+        "active_duration":
+            native::config_field_u32(config_data, native::CONFIG_OFFSET_ACTIVE_DURATION),
+        "current_total_rate_limit":
+            native::config_field_u64(config_data, native::CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT),
+        "fee_quote_available": fee_reserve.is_some(),
+        "grace_period_duration":
+            native::config_field_u32(config_data, native::CONFIG_OFFSET_GRACE_DURATION),
+        "max_rate_limit": max_rate_limit,
+        "max_total_rate_limit":
+            native::config_field_u64(config_data, native::CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT),
+        "min_rate_limit": min_rate_limit,
+        "price_per_unit": price_per_unit.to_string(),
+        "total_registrations":
+            native::config_field_u64(config_data, native::CONFIG_OFFSET_TOTAL_REGISTRATIONS),
+    });
+    if let Some(reserve) = fee_reserve {
+        let min_total = price_per_unit
+            .saturating_mul(u128::from(min_rate_limit))
+            .saturating_add(reserve);
+        let max_total = price_per_unit
+            .saturating_mul(u128::from(max_rate_limit))
+            .saturating_add(reserve);
+        out["fee_reserve"] = serde_json::Value::String(reserve.to_string());
+        out["min_total_cost"] = serde_json::Value::String(min_total.to_string());
+        out["max_total_cost"] = serde_json::Value::String(max_total.to_string());
+    }
+    out.to_string()
+}
+
+fn build_registration_cost_quote(
+    config_account: &[u8; 32],
+    config_data: &[u8],
+    rate_limit: u64,
+    fee_quote: Option<&serde_json::Value>,
+) -> String {
+    let min_rate_limit =
+        native::config_field_u64(config_data, native::CONFIG_OFFSET_MIN_RATE_LIMIT);
+    let max_rate_limit =
+        native::config_field_u64(config_data, native::CONFIG_OFFSET_MAX_RATE_LIMIT);
+    let price_per_unit =
+        native::config_field_u128(config_data, native::CONFIG_OFFSET_PRICE_PER_UNIT);
+    let price = price_per_unit.saturating_mul(u128::from(rate_limit));
+    let within_bounds = rate_limit >= min_rate_limit && rate_limit <= max_rate_limit;
+    let fee_reserve = fee_reserve_from_quote(fee_quote);
+    let mut out = serde_json::json!({
+        "config_account": bytes_to_hex(config_account),
+        "rate_limit": rate_limit,
+        "min_rate_limit": min_rate_limit,
+        "max_rate_limit": max_rate_limit,
+        "within_bounds": within_bounds,
+        "price_per_unit": price_per_unit.to_string(),
+        "price": price.to_string(),
+        "fee_quote_available": fee_reserve.is_some(),
+    });
+    if let Some(reserve) = fee_reserve {
+        let total_cost = price.saturating_add(reserve);
+        out["fee_reserve"] = serde_json::Value::String(reserve.to_string());
+        out["total_cost"] = serde_json::Value::String(total_cost.to_string());
+    }
+    out.to_string()
+}
+
 fn preflight_register(
     ctx: &RlnConfigContext,
     plan: &RlnRegisterPlan,
@@ -675,27 +788,13 @@ fn preflight_register(
             bytes_to_hex(&plan.treasury_account_id)
         ));
     }
-    let quote = fee_state::fee_quote();
-    let ceiling = |key: &str| {
-        quote
-            .as_ref()
-            .and_then(|q| q.get(key))
-            .and_then(serde_json::Value::as_u64)
-            .map(u128::from)
-    };
-    let (Some(exec), Some(stor)) = (
-        ceiling("next_base_fee_exec_ceiling"),
-        ceiling("next_base_fee_stor_ceiling"),
-    ) else {
+    let Some(reserve) = fee_reserve_from_quote(fee_state::fee_quote().as_ref()) else {
         return Ok(());
     };
     let Some((_, balance)) = wallet::native_balance(payer_hex) else {
         return Ok(());
     };
     let price = plan.price_per_unit.saturating_mul(u128::from(rate_limit));
-    let reserve = u128::from(wallet::GAS_LIMIT)
-        .saturating_mul(exec)
-        .saturating_add(REGISTER_DATA_ALLOWANCE.saturating_mul(stor));
     let needed = price.saturating_add(reserve);
     if !can_afford(balance, price, reserve) {
         return Err(format!(
@@ -1132,24 +1231,28 @@ impl RlnLezModule for RlnLezModuleImpl {
         let Some(ctx) = resolve_config_context(&config_account_id, "get_registry_bounds") else {
             return String::new();
         };
-        let cfg = &ctx.config_data;
-        serde_json::json!({
-            "active_duration":
-                native::config_field_u32(cfg, native::CONFIG_OFFSET_ACTIVE_DURATION),
-            "current_total_rate_limit":
-                native::config_field_u64(cfg, native::CONFIG_OFFSET_CURRENT_TOTAL_RATE_LIMIT),
-            "grace_period_duration":
-                native::config_field_u32(cfg, native::CONFIG_OFFSET_GRACE_DURATION),
-            "max_rate_limit": native::config_field_u64(cfg, native::CONFIG_OFFSET_MAX_RATE_LIMIT),
-            "max_total_rate_limit":
-                native::config_field_u64(cfg, native::CONFIG_OFFSET_MAX_TOTAL_RATE_LIMIT),
-            "min_rate_limit": native::config_field_u64(cfg, native::CONFIG_OFFSET_MIN_RATE_LIMIT),
-            "price_per_unit":
-                native::config_field_u128(cfg, native::CONFIG_OFFSET_PRICE_PER_UNIT).to_string(),
-            "total_registrations":
-                native::config_field_u64(cfg, native::CONFIG_OFFSET_TOTAL_REGISTRATIONS),
-        })
-        .to_string()
+        let fee_quote = fee_state::fee_quote();
+        build_registry_bounds_json(&ctx.config_data, fee_quote.as_ref())
+    }
+
+    fn estimate_registration_cost(&self, config_account_id: String, rate_limit: u64) -> String {
+        let ctx = match config_account(&config_account_id).and_then(|c| config_context(&c)) {
+            Ok(ctx) => ctx,
+            Err(problem) => {
+                eprintln!("estimate_registration_cost: {}", problem.detail);
+                return serde_json::json!({
+                    "error": format!("{}: {}", problem.status, problem.detail),
+                })
+                .to_string();
+            }
+        };
+        let fee_quote = fee_state::fee_quote();
+        build_registration_cost_quote(
+            &ctx.config_account,
+            &ctx.config_data,
+            rate_limit,
+            fee_quote.as_ref(),
+        )
     }
 }
 
@@ -1690,5 +1793,211 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), 1);
         assert!(try_reserve_session_reg_slot(&counter, Some("2")).unwrap());
         assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn fee_reserve_from_quote_computes_exact_ceiling_and_handles_missing_fields() {
+        assert_eq!(fee_reserve_from_quote(None), None);
+        assert_eq!(
+            fee_reserve_from_quote(Some(&serde_json::json!({
+                "next_base_fee_exec_ceiling": 9
+            }))),
+            None
+        );
+        assert_eq!(
+            fee_reserve_from_quote(Some(&serde_json::json!({
+                "next_base_fee_stor_ceiling": 9
+            }))),
+            None
+        );
+        assert_eq!(
+            fee_reserve_from_quote(Some(&serde_json::json!({
+                "next_base_fee_exec_ceiling": "9",
+                "next_base_fee_stor_ceiling": 9
+            }))),
+            None
+        );
+        let quote = serde_json::json!({
+            "next_base_fee_exec_ceiling": 9,
+            "next_base_fee_stor_ceiling": 8,
+        });
+        let expected = u128::from(wallet::GAS_LIMIT) * 9 + REGISTER_DATA_ALLOWANCE * 8;
+        assert_eq!(fee_reserve_from_quote(Some(&quote)), Some(expected));
+
+        let max_quote = serde_json::json!({
+            "next_base_fee_exec_ceiling": u64::MAX,
+            "next_base_fee_stor_ceiling": u64::MAX,
+        });
+        let expected_max = u128::from(wallet::GAS_LIMIT)
+            .saturating_mul(u128::from(u64::MAX))
+            .saturating_add(REGISTER_DATA_ALLOWANCE.saturating_mul(u128::from(u64::MAX)));
+        assert_eq!(fee_reserve_from_quote(Some(&max_quote)), Some(expected_max));
+    }
+
+    #[test]
+    fn registry_bounds_json_includes_fee_totals_when_quote_is_available() {
+        let cfg = make_test_config_bytes([0x33; 32]);
+        let quote = serde_json::json!({
+            "next_base_fee_exec_ceiling": 9,
+            "next_base_fee_stor_ceiling": 9,
+        });
+        let reserve = fee_reserve_from_quote(Some(&quote)).unwrap();
+
+        let with_fee: serde_json::Value =
+            serde_json::from_str(&build_registry_bounds_json(&cfg, Some(&quote))).unwrap();
+        assert_eq!(with_fee["active_duration"], 100);
+        assert_eq!(with_fee["current_total_rate_limit"], 0);
+        assert_eq!(with_fee["grace_period_duration"], 10);
+        assert_eq!(with_fee["min_rate_limit"], 10);
+        assert_eq!(with_fee["max_rate_limit"], 1_000);
+        assert_eq!(with_fee["max_total_rate_limit"], 100_000);
+        assert_eq!(with_fee["price_per_unit"], "1000");
+        assert_eq!(with_fee["total_registrations"], 0);
+        assert_eq!(with_fee["fee_quote_available"], true);
+        assert_eq!(with_fee["fee_reserve"], reserve.to_string());
+        assert_eq!(with_fee["min_total_cost"], (10_000 + reserve).to_string());
+        assert_eq!(
+            with_fee["max_total_cost"],
+            (1_000_000 + reserve).to_string()
+        );
+
+        let without_fee: serde_json::Value =
+            serde_json::from_str(&build_registry_bounds_json(&cfg, None)).unwrap();
+        assert_eq!(without_fee["fee_quote_available"], false);
+        assert!(without_fee.get("fee_reserve").is_none());
+        assert!(without_fee.get("min_total_cost").is_none());
+        assert!(without_fee.get("max_total_cost").is_none());
+        assert_eq!(without_fee["price_per_unit"], "1000");
+    }
+
+    #[test]
+    fn registration_cost_quote_covers_bounds_fee_presence_and_overflow() {
+        let account = [0xab; 32];
+        let cfg = make_test_config_bytes([0x33; 32]);
+        let quote = serde_json::json!({
+            "next_base_fee_exec_ceiling": 9,
+            "next_base_fee_stor_ceiling": 9,
+        });
+        let reserve = fee_reserve_from_quote(Some(&quote)).unwrap();
+
+        // Within bounds with fee quote (exact min, mid, exact max).
+        for rate in [10u64, 100, 1_000] {
+            let doc: serde_json::Value = serde_json::from_str(&build_registration_cost_quote(
+                &account,
+                &cfg,
+                rate,
+                Some(&quote),
+            ))
+            .unwrap();
+            let price = 1_000u128 * u128::from(rate);
+            assert_eq!(doc["config_account"], bytes_to_hex(&account));
+            assert_eq!(doc["rate_limit"], rate);
+            assert_eq!(doc["min_rate_limit"], 10);
+            assert_eq!(doc["max_rate_limit"], 1_000);
+            assert_eq!(doc["within_bounds"], true);
+            assert_eq!(doc["price_per_unit"], "1000");
+            assert_eq!(doc["price"], price.to_string());
+            assert_eq!(doc["fee_quote_available"], true);
+            assert_eq!(doc["fee_reserve"], reserve.to_string());
+            assert_eq!(doc["total_cost"], (price + reserve).to_string());
+        }
+
+        // Below min and above max report within_bounds = false.
+        for out_of_bounds in [0u64, 9, 1_001] {
+            let doc: serde_json::Value = serde_json::from_str(&build_registration_cost_quote(
+                &account,
+                &cfg,
+                out_of_bounds,
+                Some(&quote),
+            ))
+            .unwrap();
+            assert_eq!(doc["within_bounds"], false, "rate {out_of_bounds}");
+        }
+
+        // Without fee quote omits fee_reserve and total_cost.
+        let no_fee: serde_json::Value =
+            serde_json::from_str(&build_registration_cost_quote(&account, &cfg, 100, None))
+                .unwrap();
+        assert_eq!(no_fee["fee_quote_available"], false);
+        assert!(no_fee.get("fee_reserve").is_none());
+        assert!(no_fee.get("total_cost").is_none());
+        assert_eq!(no_fee["price"], "100000");
+
+        // Saturating arithmetic overflow boundary.
+        let max_cfg = borsh::to_vec(&rln_layouts::ConfigState {
+            tree_id: [0x33; 32],
+            price_per_unit: u128::MAX,
+            treasury_account_id: [0x44; 32],
+            total_registrations: 0,
+            max_total_rate_limit: 100_000,
+            current_total_rate_limit: 0,
+            active_duration_for_new_memberships_sec: 100,
+            grace_period_duration_for_new_memberships_sec: 10,
+            min_rate_limit: 1,
+            max_rate_limit: 10,
+            next_index: 0,
+        })
+        .unwrap();
+        let sat: serde_json::Value = serde_json::from_str(&build_registration_cost_quote(
+            &account,
+            &max_cfg,
+            2,
+            Some(&quote),
+        ))
+        .unwrap();
+        assert_eq!(sat["price"], u128::MAX.to_string());
+        assert_eq!(sat["total_cost"], u128::MAX.to_string());
+
+        let sat_bounds: serde_json::Value =
+            serde_json::from_str(&build_registry_bounds_json(&max_cfg, Some(&quote))).unwrap();
+        assert_eq!(sat_bounds["min_total_cost"], u128::MAX.to_string());
+        assert_eq!(sat_bounds["max_total_cost"], u128::MAX.to_string());
+    }
+
+    #[test]
+    fn config_account_accepts_caip10_hex_and_base58_and_rejects_malformed() {
+        let bytes = [0x42; 32];
+        let hex_lower = bytes_to_hex(&bytes);
+        let hex_upper_prefixed = format!("0x{}", hex_lower.to_ascii_uppercase());
+        let b58 = crate::base58::encode32(&bytes);
+
+        for valid in [
+            hex_lower.clone(),
+            hex_upper_prefixed.clone(),
+            b58.clone(),
+            format!("logos:devnet:{hex_lower}"),
+            format!("logos:testnet-z1:{hex_upper_prefixed}"),
+            format!("logos:devnet_04:{b58}"),
+            format!("  logos:testnet:{hex_lower}  "),
+        ] {
+            assert_eq!(
+                config_account(&valid).unwrap(),
+                bytes,
+                "valid input: {valid:?}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "not-an-account",
+            &format!("logos::{hex_lower}"),
+            &format!(":devnet:{hex_lower}"),
+            "logos:devnet:",
+            &format!("logos:{hex_lower}"),
+            &format!("logos:devnet:{hex_lower}:extra"),
+            &format!("logos:dev net:{hex_lower}"),
+            "logos:devnet:not-an-account",
+        ] {
+            let err = config_account(invalid).unwrap_err();
+            assert_eq!(err.status, "invalid", "invalid input: {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn estimate_registration_cost_returns_structured_error_on_invalid_account() {
+        let reply = RlnLezModuleImpl.estimate_registration_cost("not-an-account".to_owned(), 100);
+        let doc: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        let err = doc["error"].as_str().expect("error field");
+        assert!(err.starts_with("invalid: "), "got {reply}");
     }
 }
